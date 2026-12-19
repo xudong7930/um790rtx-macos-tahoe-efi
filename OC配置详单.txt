@@ -1,0 +1,154 @@
+### Kernel->Add (顺序即加载顺序)
+ 0 ON  Lilu.kext                          Min=-         Max=-
+ 1 ON  IntelBluetoothFirmware.kext        Min=-         Max=-
+ 2 ON  BlueToolFixup.kext                 Min=21.0.0    Max=-
+ 3 ON  BTLEAdvFixup.kext                  Min=25.0.0    Max=25.99.99
+ 4 ON  ForbiddenItlwm.kext                Min=25.0.0    Max=25.99.99
+ 5 ON  PhxXhciKick.kext                   Min=-         Max=-
+ 6 ON  WujieXhciIntx.kext                 Min=-         Max=-
+ 7 ON  PhxBringup.kext                    Min=-         Max=-
+ 8 off PhxAccel.kext                      Min=-         Max=-
+ 9 ON  AMFIPass.kext                      Min=20.0.0    Max=-
+10 ON  AppleALC.kext                      Min=-         Max=-
+11 ON  AppleMCEReporterDisabler.kext      Min=-         Max=-
+12 ON  BrightnessKeys.kext                Min=-         Max=-
+13 off IntelBTPatcher.kext                Min=-         Max=-
+14 ON  NVMeFix.kext                       Min=18.0.0    Max=-
+15 ON  RTL812xLucy.kext                   Min=-         Max=-
+16 ON  RestrictEvents.kext                Min=-         Max=-
+17 ON  VirtualSMC.kext                    Min=-         Max=-
+18 ON  SMCBatteryManager.kext             Min=-         Max=-
+19 ON  SMCLightSensor.kext                Min=-         Max=-
+20 ON  USBToolBox.kext                    Min=-         Max=-
+21 ON  UTBDefault.kext                    Min=-         Max=-
+22 ON  PhxCPPC.kext                       Min=25.0.0    Max=25.99.99
+23 ON  IOAudioHDA.kext                    Min=-         Max=-
+
+### ACPI->Add
+ON  SSDT-ALS0.aml
+ON  SSDT-EC.aml
+ON  SSDT-PLUG-ALT.aml
+ON  SSDT-PNLF.aml
+ON  SSDT-USB-Reset.aml
+ON  SSDT-USBX.aml
+ON  SSDT-XOSI.aml
+ON  SSDT-ALIBFix.aml
+
+### UEFI->Drivers
+ON  apfs_aligned.efi  LoadEarly=False
+ON  HfsPlus.efi  LoadEarly=False
+ON  OpenCanopy.efi  LoadEarly=False
+ON  OpenRuntime.efi  LoadEarly=False
+ON  ResetNvramEntry.efi  LoadEarly=False
+
+### Booter->Quirks (非默认)
+  AllowRelocationBlock = True
+  AvoidRuntimeDefrag = True
+  DevirtualiseMmio = True
+  DisableVariableWrite = True
+  EnableSafeModeSlide = True
+  FixupAppleEfiImages = True
+  ProvideCustomSlide = True
+  RebuildAppleMemoryMap = True
+  ResizeAppleGpuBars = -1
+  SetupVirtualMap = True
+  SyncRuntimePermissions = True
+
+### Kernel->Quirks (非默认)
+  CustomSMBIOSGuid = True
+  DisableIoMapper = True
+  DisableLinkeditJettison = True
+  LapicKernelPanic = True
+  PanicNoKextDump = True
+  ProvideCurrentCpuInfo = True
+  SetApfsTrimTimeout = -1
+
+### UEFI->Quirks (非默认)
+  EnableVectorAcceleration = True
+  ReleaseUsbOwnership = True
+  RequestBootVarRouting = True
+  ResizeGpuBars = -1
+
+### PlatformInfo
+  SystemProductName = MacPro7,1
+  Generic.SystemProductName = MacPro7,1
+  Generic.SystemMemoryStatus = Auto
+  Generic.ProcessorType = 3841
+  Generic.SystemSerialNumber = REPLACE_WITH_YOUR_SERIAL
+  Generic.MLB = REPLACE_WITH_YOUR_MLB
+  Generic.SystemUUID = 00000000-0000-0000-0000-000000000000
+  Generic.ROM = 00 00 00 00 00 00
+  UpdateSMBIOSMode = Custom
+
+### Misc->Boot
+  ConsoleAttributes = 0
+  HibernateMode = None
+  HibernateSkipsPicker = False
+  HideAuxiliary = False
+  InstanceIdentifier = 
+  LauncherOption = Disabled
+  LauncherPath = Default
+  PickerAttributes = 17
+  PickerAudioAssist = False
+  PickerMode = External
+  PickerVariant = Auto
+  PollAppleHotKeys = False
+  ShowPicker = True
+  TakeoffDelay = 0
+  Timeout = 5
+
+### Misc->Debug
+  AppleDebug = False
+  ApplePanic = True
+  DisableWatchDog = True
+  DisplayDelay = 0
+  DisplayLevel = 2147483650
+  LogModules = 
+  SysReport = False
+  Target = 35
+
+### Misc->Security
+  AllowSetDefault = True
+  ApECID = 0
+  AuthRestart = False
+  BlacklistAppleUpdate = True
+  DmgLoading = Signed
+  EnablePassword = False
+  ExposeSensitiveData = 7
+  HaltLevel = 2147483648
+  PasswordHash = b''
+  PasswordSalt = b''
+  ScanPolicy = 0
+  SecureBootModel = Disabled
+  Vault = Optional
+
+### NVRAM boot-args
+  keepsyms=1 -amfipassbeta -ibtcompatbeta revpatch=sbvmm,cpuname ipc_control_port_options=0 -nohe phxkick=0 wujiexhci=1 amfi=0x80 amfi_get_out_of_my_way=0x1 phxdebug=1 -btleadv -btleadvnodupfilter -itlawdlamsdurx -itlawdlamsdutx
+
+### Kext 版本
+  AMFIPass.kext                    1.4.1        1.4.1
+  AppleALC.kext                    1.9.9        1.9.9
+  AppleMCEReporterDisabler.kext    ?            1.2
+  BTLEAdvFixup.kext                0.9.13       0.9.13
+  BlueToolFixup.kext               2.7.3        2.7.3
+  BrightnessKeys.kext              ?            1.0.4
+  ForbiddenItlwm.kext              0.7.0        0.7.0
+  ForgedInvariant.kext             ![Errno 2] No such file or directory: '/Volumes/EFI/EFI/OC/Kexts/ForgedInvariant.kext/Contents/Info.plist'
+  IOAudioHDA.kext                  1.0.8        1.0.8
+  IntelBTPatcher.kext              2.5.0        2.5.0
+  IntelBluetoothFirmware.kext      2.5.0        2.5.0
+  Lilu.kext                        1.7.3        1.7.3
+  NVMeFix.kext                     1.1.4        1.1.4
+  NootedRed.kext                   ![Errno 2] No such file or directory: '/Volumes/EFI/EFI/OC/Kexts/NootedRed.kext/Contents/Info.plist'
+  PhxAccel.kext                    0.1          0.1
+  PhxBringup.kext                  1.0.0        1.0.0
+  PhxCPPC.kext                     1.0.2        1.0.2
+  PhxXhciKick.kext                 1.0.0        1.0.0
+  RTL812xLucy.kext                 1.1.3        1.1.302
+  RestrictEvents.kext              1.1.7        1.1.7
+  SMCBatteryManager.kext           1.3.9        1.3.9
+  SMCLightSensor.kext              1.3.9        1.3.9
+  USBToolBox.kext                  ?            1.2.0
+  UTBDefault.kext                  1.0          1.0
+  VirtualSMC.kext                  1.3.9        1.3.9
+  WujieXhciIntx.kext               1.0.0        1.0.0

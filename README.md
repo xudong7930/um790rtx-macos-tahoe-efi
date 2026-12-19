@@ -1,0 +1,280 @@
+# 铭凡 UM790 Pro 黑苹果 —— EFI 备份与重装指南
+
+> 备份时间：2026-12-19 21:29（系统当前处于可正常启动状态）
+> 硬盘：ZHITAI PC005 256GB = macOS / BIWIN NA80H1M40 1TB = Windows 10
+
+---
+
+## 1. 备份清单
+
+| 文件 | 大小 | 说明 |
+|---|---|---|
+| `OC-EFI-macOS26.7.3-20261219.zip` | 43M | **引导用的完整 EFI**（OC + 全部 kext + ACPI + 驱动），解压后直接是 `EFI/` 目录 |
+| `OC配置详单.txt` | 6 KB | config.plist 全部关键值的人肉可读版本（kext 顺序/开关/版本、quirks、SMBIOS、boot-args） |
+
+| `SHA256.txt` | — | zip 校验值 |
+
+zip 的 SHA256：
+```
+e379186128f79d8a6959157663e0644e58fa9cd42e89849bc23acdb99348cf7c
+```
+
+---
+
+## 2. 硬件与系统基线
+
+| 项 | 值 |
+|---|---|
+| CPU | AMD Ryzen 9 7940HS（8C16T） |
+| 核显 | Radeon 780M（Metal 3，VRAM 8 GB，4K 3840×2160） |
+| 内存 | 48 GB |
+| SMBIOS | **MacPro7,1**（Custom） |
+| 序列号 | `REPLACE_WITH_YOUR_SERIAL`（必须自己生成） |
+| MLB | `REPLACE_WITH_YOUR_MLB`（必须自己生成） |
+| SystemUUID | `00000000-0000-0000-0000-000000000000` |
+| ROM | `00 00 00 00 00 00` |
+| 无线网卡 | Intel AX210（Wi-Fi `en2`，蓝牙 8087:0032） |
+| macOS | 26.7.3 / 25G342，内核 25.6.0 |
+| SIP | 已关闭（boot-args 带 `amfi=0x80`） |
+| FileVault | 关闭 |
+
+> ⚠️ **发布前已把三码（序列号 / MLB / UUID / ROM）全部清空，你拿到手必须自己生成一套**，否则：
+> - 序列号非法 → macOS 可能拒绝进入系统或频繁要求重新激活
+> - 多台机器共用同一套三码 → iCloud / iMessage / FaceTime 互相踢下线，甚至有封号风险
+>
+> 生成方法（在任意一台 Mac 上）：
+> 1. 下载 [GenSMBIOS](https://github.com/corpnewt/GenSMBIOS)
+> 2. 运行 `python3 GenSMBIOS.command` → 选 `3. Generate SMBIOS`
+> 3. 机型填 **`MacPro7,1`**，它会给出 Serial / MLB / SystemUUID / MAC
+> 4. 把 4 个值填进 `config.plist` 的 `PlatformInfo → Generic`：
+>    - `SystemSerialNumber` ← Serial
+>    - `MLB` ← Board Serial
+>    - `SystemUUID` ← SmUUID
+>    - `ROM` ← MAC 转成的 6 字节（用 ProperTree 直接粘 12 位十六进制即可）
+> 5. `plutil -lint config.plist` 校验后替换进 ESP
+
+---
+
+## 3. 重装后的恢复步骤
+
+### 3.1 挂载新系统的 ESP
+
+```bash
+diskutil list                      # 找到 macOS 盘那个 209.7 MB 的 EFI 分区
+sudo diskutil mount disk0s1        # 挂载到 /Volumes/EFI
+```
+
+### 3.2 把备份的 EFI 放进去
+
+```bash
+cd /Volumes/EFI
+cp -R /path/to/解压后的/EFI .      # 覆盖前先确认里面是不是空的新 ESP
+ls EFI/OC/config.plist             # 存在即成功
+```
+
+目录结构必须是：
+```
+EFI/
+├── APPLE/            # 固件更新相关，可留可删
+├── Boot/
+│   └── BOOTx64.efi   # 兜底启动器
+└── OC/
+    ├── ACPI/         # 8 个 SSDT
+    ├── Drivers/      # 5 个 efi
+    ├── Kexts/        # 24 个 kext（含 2 个空壳）
+    ├── Resources/    # OpenCanopy 主题图标
+    ├── Tools/
+    └── config.plist
+```
+
+### 3.3 BIOS 关键设置（AMD 平台，缺一项就可能起不来）
+
+- **Secure Boot：关闭**
+- **CSM / Legacy Boot：关闭**（纯 UEFI）
+- **Above 4G Decoding：开启**
+- **Re-Size BAR Support：开启**（config 里 `ResizeGpuBars = -1` 表示不干预）
+- **Fast Boot：关闭**
+- **IOMMU：保持开启**（config 用 `DisableIoMapper = true` 处理）
+- **XHCI Hand-off：开启**
+- **SVM（虚拟化）：可开可关**，与 macOS 无关
+- 启动顺序里 **OpenCore 必须排在 Windows Boot Manager 前面**
+
+### 3.4 恢复 Windows 的独立引导（Windows 盘重装后需要重做一次）
+
+Windows 盘（BIWIN 1TB）上已有独立 ESP（`disk1p3`，200 MB）。如果重装了 Windows 把它弄没了，用管理员 PowerShell：
+
+```powershell
+# 1. 从 C: 尾部收缩 300MB 并新建 ESP
+$p = Get-Partition -DriveLetter C
+Resize-Partition -DriveLetter C -Size ($p.Size - 300MB)
+$new = New-Partition -DiskNumber $p.DiskNumber -UseMaximumSize -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+Format-Volume -Partition $new -FileSystem FAT32 -NewFileSystemLabel "EFI" -Confirm:$false
+
+# 2. 用 mountvol 挂载（不要用 assign letter，实测会绑错盘）
+$guid = (Get-Partition -DiskNumber $p.DiskNumber -PartitionNumber $new.PartitionNumber).AccessPaths[0]
+mountvol T: $guid
+
+# 3. 写引导文件
+bcdboot C:\Windows /s T: /f UEFI
+bcdedit /store T:\EFI\Microsoft\Boot\BCD /set {bootmgr} device partition=T:
+```
+
+> 踩过的坑：`diskpart assign letter=S` 表面上成功，实际 S: 还指着 macOS 盘的 ESP，结果 bcdboot 把 Windows 引导写进了**错误的盘**。用 `mountvol` 按卷 GUID 挂载才可靠。
+
+### 3.5 把 OpenCore 设为固件第一启动项
+
+现在的 BootOrder 是 `Boot0002(OpenCore) → Boot0000(Windows Boot Manager) → Boot0001(UEFI Shell)`。
+
+- 如果 BIOS 里还能看到 "OpenCore" 条目，直接在 BIOS 的 Boot 页调到第一位
+- 如果丢了，进 Windows 执行：
+
+```powershell
+bcdedit /enum firmware                                   # 找到 OpenCore 的 identifier
+bcdedit /set {fwbootmgr} displayorder {那串GUID} /addfirst
+```
+
+已知 GUID：OpenCore = `{65eb73be-fb5d-11f1-8a22-806e6f6e6963}`，EFI Shell = `{65eb73bd-fb5d-11f1-8a22-806e6f6e6963}`
+
+---
+
+## 4. 引导行为（Misc → Boot / Debug / Security）
+
+| 键 | 值 | 含义 |
+|---|---|---|
+| `ShowPicker` | true | 开机显示系统选择菜单 |
+| `Timeout` | 5 | 菜单等 5 秒后自动进默认项 |
+| `PickerMode` | External | 用 OpenCanopy 图形菜单 |
+| `PickerAttributes` | 17 | 菜单样式 |
+| `HideAuxiliary` | false | 显示 Recovery / ResetNVRAM 等辅助项 |
+| `ScanPolicy` | 0 | 扫描所有设备（0.3 秒左右的代价，换来 U 盘也能启动） |
+| `SecureBootModel` | Disabled | 不用 Apple 安全启动 |
+| `Vault` | Optional | 不做 config 签名校验（改配置不用重签） |
+| `ApplePanic` | true | panic 时保存报告 |
+| `DisableWatchDog` | true | 关看门狗 |
+| `Debug → Target` | 35 | 开日志（**改成 0 可省一点启动时间，但看不到引导层报错**） |
+| `Debug → DisplayLevel` | 2147483650 | 只显示错误 |
+
+OC 里已经把 macOS 盘旧 ESP 上的 `Microsoft\Boot\bootmgfw.efi` 改名成 `.bak`，这样菜单里不会出现两个 Windows 入口。**不要再改回来**，否则 Windows 会从 macOS 盘引导，破坏"两盘独立"的结构。
+
+---
+
+## 5. boot-args（NVRAM → Add → 7C436110-...）
+
+```
+keepsyms=1 -amfipassbeta -ibtcompatbeta revpatch=sbvmm,cpuname ipc_control_port_options=0 -nohe phxkick=0 wujiexhci=1 amfi=0x80 amfi_get_out_of_my_way=0x1 phxdebug=1 -btleadv -btleadvnodupfilter -itlawdlamsdurx -itlawdlamsdutx
+```
+
+逐项作用：
+
+| 参数 | 作用 |
+|---|---|
+| `keepsyms=1` | panic 时保留符号，便于看栈 |
+| `-amfipassbeta` | AMFIPass 允许关 AMFI |
+| `-ibtcompatbeta` | 蓝牙兼容模式（Intel BT 用） |
+| `revpatch=sbvmm,cpuname` | RestrictEvents：显示正确 CPU 名、绕过机型限制 |
+| `ipc_control_port_options=0` | AMD 平台必需 |
+| `-nohe` | 关闭 hibernation 相关 |
+| `phxkick=0` / `wujiexhci=1` | USB 控制器补丁参数（XHCI kick 关闭 / 无界 XHCI 开启） |
+| `amfi=0x80` / `amfi_get_out_of_my_way=0x1` | 关 AMFI（允许未签名 kext） |
+| `phxdebug=1` | ⚠️ **Phx\* 诊断 kext 的日志开关，每开一次机往 ESP 写约 3 MB LOGS**，排错结束建议删掉 |
+| `-btleadv -btleadvnodupfilter` | BTLEAdvFixup：AirDrop/BLE 广播修复 |
+| `-itlawdlamsdurx` / `-itlawdlamsdutx` | ForbiddenItlwm：AWDL 空口并发收发 |
+
+---
+
+## 6. kext 加载顺序（顺序错了蓝牙 / Wi-Fi 直接不工作）
+
+| # | kext | 状态 | 版本 | 作用 |
+|---|---|---|---|---|
+| 0 | Lilu | ON | 1.7.3 | 一切补丁的底座 |
+| 1 | IntelBluetoothFirmware | ON | 2.5.0 | Intel 蓝牙固件上传 |
+| 2 | BlueToolFixup | ON (≥21.0.0) | 2.7.3 | 修复 macOS 12+ 蓝牙栈 |
+| 3 | BTLEAdvFixup | ON (25.0.0–25.99.99) | 0.9.13 | BLE 广播 / AirDrop |
+| 4 | ForbiddenItlwm | ON (25.0.0–25.99.99) | 0.7.0 | AX210 Wi-Fi + AWDL（AirDrop 关键） |
+| 5 | PhxXhciKick | ON | 1.0.0 | USB XHCI 补丁 |
+| 6 | WujieXhciIntx | ON | 1.0.0 | USB 中断修复 |
+| 7 | PhxBringup | ON | 1.0.0 | 平台初始化补丁 |
+| 8 | PhxAccel | **off** | 0.1 | 关闭（780M 已原生加速，开了会冲突） |
+| 9 | AMFIPass | ON (≥20.0.0) | 1.4.1 | 允许关 AMFI |
+| 10 | AppleALC | ON | 1.9.9 | 板载声卡 |
+| 11 | AppleMCEReporterDisabler | ON | 1.2 | 关闭 MCE 报错 |
+| 12 | BrightnessKeys | ON | 1.0.4 | 亮度键（台式机可关） |
+| 13 | IntelBTPatcher | **off** | 2.5.0 | ⚠️ **绝对不要开**，见第 7 节 |
+| 14 | NVMeFix | ON (≥18.0.0) | 1.1.4 | NVMe 电源管理 |
+| 15 | RTL812xLucy | ON | 1.1.3 | 2.5G 有线网卡 |
+| 16 | RestrictEvents | ON | 1.1.7 | CPU 名 / 机型限制绕过 |
+| 17 | VirtualSMC | ON | 1.3.9 | SMC 模拟 |
+| 18 | SMCBatteryManager | ON | 1.3.9 | 电池（台式机冗余） |
+| 19 | SMCLightSensor | ON | 1.3.9 | 环境光（台式机冗余） |
+| 20 | USBToolBox | ON | 1.2.0 | USB 映射底座 |
+| 21 | UTBDefault | ON | 1.0 | USB 端口映射表 |
+| 22 | PhxCPPC | ON (25.0.0–25.99.99) | 1.0.2 | CPPC 电源管理 |
+| 23 | IOAudioHDA | ON | 1.0.8 | HDA 音频 |
+
+**Kexts 目录里还有两个空壳**：`NootedRed.kext`、`ForgedInvariant.kext` —— 只有空的 `Contents/MacOS`，没有二进制，**不参与加载**，留着无影响，删掉也行。
+
+### ACPI（8 个 SSDT）
+
+`SSDT-ALS0`（环境光占位）、`SSDT-EC`（嵌入式控制器）、`SSDT-PLUG-ALT`（CPU 电源管理）、`SSDT-PNLF`（背光）、`SSDT-USB-Reset`（USB 复位）、`SSDT-USBX`（USB 供电参数）、`SSDT-XOSI`（系统判断）、`SSDT-ALIBFix`（ALIB 修复）
+
+### Drivers（5 个）
+
+`OpenRuntime.efi`（必需）、`apfs_aligned.efi`、`HfsPlus.efi`、`OpenCanopy.efi`（图形菜单）、`ResetNvramEntry.efi`（菜单里的清 NVRAM 项）
+
+### 内存 / 内核 Quirks（已调好的，别乱动）
+
+`Booter`：AllowRelocationBlock、AvoidRuntimeDefrag、DevirtualiseMmio、DisableVariableWrite、EnableSafeModeSlide、FixupAppleEfiImages、ProvideCustomSlide、RebuildAppleMemoryMap、SetupVirtualMap、SyncRuntimePermissions = true，ResizeAppleGpuBars = -1
+
+`Kernel`：CustomSMBIOSGuid、DisableIoMapper、DisableLinkeditJettison、LapicKernelPanic、PanicNoKextDump、ProvideCurrentCpuInfo = true，SetApfsTrimTimeout = -1（不干预 TRIM，系统已开 TRIM）
+
+`UEFI`：RequestBootVarRouting、ReleaseUsbOwnership、EnableVectorAcceleration = true，ResizeGpuBars = -1
+
+---
+
+## 7. 三条红线（都是这台机器实测踩出来的）
+
+### ① 绝不启用 `IntelBTPatcher.kext`
+2026-12-19 实测：一启用，开机进度条走到 **2/3 就自动重启**，无限循环。它是内核层给 `bluetoothd` 打二进制补丁的，在 AMD + macOS 26 上直接 panic。要用蓝牙只能换别的路线，不能开它。
+
+### ② `phxdebug=1` 会让 ESP 每次开机涨 3 MB
+Phx\* 那几个 kext 会把 `phxcap/phxdiag/phxload/phxkm/phxsnapshot` 写到 `EFI/LOGS/`。一天几十次开机就是几百 MB，还会占满 ESP。排错完了就把这个参数删掉。
+
+### ③ ESP 上的垃圾在 Windows 里删不掉
+Windows 删除 ESP 里的东西会进 `$Recycle.Bin`，然后 `Remove-Item` / `rd /s /q` / `attrib -r` / `Clear-RecycleBin` 全都 Access denied。必须在 macOS 侧：
+
+```bash
+sudo rm -rf "/Volumes/EFI/\$Recycle.Bin"
+```
+
+---
+
+## 8. 已知遗留问题（不影响开机）
+
+1. **蓝牙控制器不注册**：USB 里能看到 `8087:0032`，`IntelBluetoothFirmware` 也绑上了，但 `IOBluetoothHostController` 从不生成，`bluetoothd` 崩溃后被 corpse 回收 → `system_profiler SPBluetoothDataType` 为空。26 上暂无可靠方案。
+2. **AirDrop 速度**：走 AWDL 点对点，**不依赖路由器**；但连着 Wi-Fi 时 AWDL 被 Infra 抢占（只共享 6 信道），要跑满得先断 Wi-Fi。路由器 5G 用 149 / 80MHz 只是让固件放开这个信道。
+3. **睡眠完全关闭**：`sleep 0`、`hibernatemode 0`。黑苹果常规做法，需要的话 `sudo pmset -a sleep 10`。
+4. **登录密码 / 自动登录不在这份备份里**：密码是系统层的事，重装后要重设；自动登录靠 `/etc/kcpassword` + `com.apple.loginwindow autoLoginUser`，也是系统文件，EFI 里没有。
+
+---
+
+## 9. 日常操作备忘
+
+```bash
+# 挂载 / 卸载 ESP
+sudo diskutil mount disk0s1
+sudo diskutil unmount /Volumes/EFI
+
+# 改 config 前一定先备份（这台机器已经靠它救回来一次）
+cd /Volumes/EFI/EFI/OC
+cp config.plist config.plist.bak.$(date +%Y%m%d-%H%M%S)
+plutil -lint config.plist     # 改完必须校验
+
+# 单盘启动验证（拔盘测试）：两块盘各自单独存在都要能进系统
+```
+
+发布版已移除：所有 `config.plist.bak.*` 调试备份（含原机三码）、`EFI/Microsoft`（25 MB Windows 引导残留，与本 EFI 无关）、`.DS_Store`。
+
+自己动手改配置前，仍然建议先备份：
+```bash
+cp config.plist config.plist.bak.$(date +%Y%m%d-%H%M%S)
+```
