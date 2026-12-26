@@ -1012,3 +1012,70 @@ touch /Users/Shared/gpu/phxboot-m2
 | 崩溃/异常 | 无 |
 
 **#68 为什么这次没看到效果**：它只对"含 `air.static_init` 的 AIR 模块"生效，本机命中者就是 CoreAnimation 那个 uber shader；而翻译结果有磁盘缓存，缓存命中时根本不走编译，所以日志里 `fc dce` 只有我自己 grep 的那两行。要真正量它，需要在**清掉 shader 缓存后重启 WindowServer**（等价于注销重登）跑一次冷编译——远程环境下会断会话，留到下次本人在机器前做。
+
+## 18. #68 冷编译实测 + 第四批移植：#66 + #75（2026-12-26 23:2x）
+
+### 18.1 清 shader 缓存跑冷编译的正确姿势
+
+翻译结果的磁盘缓存有两处，**清的时候必须两边一起清**，否则 root 侧（WindowServer 用）命中缓存照样不编译：
+
+```bash
+mv ~/Library/Caches/nvmtl           ~/Library/Caches/nvmtl.bak-$(date +%Y%m%d-%H%M%S)
+sudo mv /var/root/Library/Caches/nvmtl /var/root/Library/Caches/nvmtl.bak-$(date +%Y%m%d-%H%M%S)
+```
+
+本次清掉的是用户侧 131 MB / 3790 文件 + root 侧 101 MB。清完重启即等价于"冷编译开机"，不需要注销重登——重启本来就会起新的 WindowServer。副作用是首次登录到桌面明显变慢、各 App 首次启动都要重编 shader，属预期。
+
+### 18.2 #68 实测结果（23:27:42 开机，缓存为空）
+
+WindowServer 在 23:27:56.067–23:28:01.208（**5.1 s**）内编译了 8 个 uber shader 变体，每个都被预特化 + DCE 裁掉：
+
+```
+fc dce: pruned 694193 -> 100653 B (84 loads folded, 75 dead fns)
+fc dce: pruned 694193 -> 102841 B (84 loads folded, 74 dead fns)
+┄ 共 8 个变体，体积 694 KB -> 100–110 KB
+```
+
+即 694 KB IR → 约 100 KB，折叠 84 个全局 load、灭掉 73–75 个死函数，8 个变体平均 0.6 s/个。`iconservicesagent` 的小 shader 顺带裁掉（65,717 → 18,871 B）。**结论：#68 有效，且只在冷编译路径体现，暖缓存下看不出差别。**
+
+### 18.3 #69 的验证结论（与原预期不同，重要）
+
+| 项 | 本次开机 |
+| --- | --- |
+| 开机 → `armed and released` | 23:27:42 → 23:27:53，11 s |
+| arm → 脚本 `done` | 23:27:53 → 23:29:27（约 94 s 的 settle 等待） |
+| `nvram -p \| grep phxfb-boot` | `1` |
+| `phxboot.log` 收尾 | `WindowServer pid 197, frames on the panel 2873` → `PhxAMDFB armed for the next boot` → `done 23:29:27` |
+
+历史每次 arm 也都在 6–11 s 区间（15:18:56→15:19:02、17:24:24→17:24:31 等），**`done` 后段那 ~90 s 是脚本主动等 panel 出帧再写 nvram 的固定等待，不是 arm 慢**。所以 #69 的价值是"不抢跑、等 `debug.nvaccelfb` 真就绪再 arm"，不带来开机提速，别再按"缩短 107 s"去期待它。
+
+同窗口运行时计数：`nvaccel_iop_ok` = `phxfb_db_flips` = 5126、`iop_fail` = 0、`-1000158000` = 0、256B 不对齐快速拒绝与私有图兜底 26:26、`phx_gfx_active_mhz` = 1100。
+
+### 18.4 第四批：#66 + #75 移植要点
+
+| PR | 内容 | 落地情况 |
+| --- | --- | --- |
+| #66 | (a) 同一 command buffer 内对 buffer-copy 纹理的 `nvmtlSurfaceIn` 去重（`_bufInSeen[16]`）；(b) SPIR-V 里 `op==71 / wc==4 / w[i+2]==34` 的 heap 边界修正；(c) 描述符 copy 集合走 `NVMTL_COPY_HAS` 位掩码；(d) 线性别名行距按厂商粒度判断（AMD 256 B，其它 32 B）；(e) `vmMap` 支持只读 PTE，host 导入 BO 在 `kIODirectionInOut` 失败时回落 `kIODirectionOut` + 清 `0x40` 位 | (a)(b)(c)(d) 已应用；(e) 基线本机代码已含，diff 里那段是干净重复。`Makefile` 测试挂钩与 `tests/test_native_vm.py` 因本机结构不同跳过 |
+| #75 | 多平面 IOSurface 导入 + `nvmtl_vk_cmd_image_host_upload`（命令缓冲内直接做 host→image 上传，不再每次同步 bilateral 拷贝） | 已应用；`nvmtl_vk.h` 声明 hunk 冲突（本地已有 `nvmtl_vk_is_integrated`），手工补插一行 |
+
+冲突处理：`patch -F3` 后剩 3 个 reject——`Makefile`、`nvmtl_vk.c` 的 2964/3078 两处（都是 #90 已重写过的描述符快照区，语义重复，丢弃）、`tests/test_native_vm.py`（本机无此文件）。手工补的是 `nvmtl_vk.h` 的一行 extern 声明。
+
+部署：
+
+- 新驱动 sha256 前缀 `759bbd2e27b075ce`（签名后 1,634,240 B，含 #68/#90/#66/#75），旧版（`bb679bb3`）备份在 `UM790-EFI恢复/NVMTLDriver.pre-66-75-20261226-233221`。
+- 新 `PhxBringup` sha256 前缀 `c8086b5257aa5461`（79,696 B，含只读 PTE 映射路径），旧版（`f4da960e`）备份在 `UM790-EFI恢复/phxbringup-backup-20261226-233221`。
+- ESP 挂在 `disk0s1`（`sudo diskutil mount disk0s1`），kext 路径 `/Volumes/EFI/EFI/OC/Kexts/PhxBringup.kext/Contents/MacOS/PhxBringup`，拷完要 `chmod 755`。
+
+### 18.5 回滚
+
+```bash
+# 用户态驱动
+sudo cp /Users/mac/Documents/UM790-EFI恢复/NVMTLDriver.pre-66-75-20261226-233221 \
+        /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver
+sudo codesign --force --sign - /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver
+# 内核侧
+sudo diskutil mount disk0s1
+sudo cp /Users/mac/Documents/UM790-EFI恢复/phxbringup-backup-20261226-233221/PhxBringup \
+        /Volumes/EFI/EFI/OC/Kexts/PhxBringup.kext/Contents/MacOS/PhxBringup
+sudo chmod 755 /Volumes/EFI/EFI/OC/Kexts/PhxBringup.kext/Contents/MacOS/PhxBringup
+```
