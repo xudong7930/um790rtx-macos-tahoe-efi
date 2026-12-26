@@ -1096,3 +1096,92 @@ sudo chmod 755 /Volumes/EFI/EFI/OC/Kexts/PhxBringup.kext/Contents/MacOS/PhxBring
 | 崩溃 / 渲染报错 | 无（`lazy air` 解码 0 failed） |
 
 结论：#66+#75 无回归，#75 的多平面 IOSurface 导入与命令缓冲内 host 上传路径实际被 Doubao / WindowServer 命中。`copy_us` 已低到 <1 µs/帧，说明"非 256 行距走双拷"的开销在本机不是瓶颈——后续不必再为这条路径优化。
+
+## 19. "4K30 限制"其实已经不存在：面板是 4K60，问题在刷新率上报（2026-12-26 23:40 – 12-27 00:10）
+
+### 19.1 先纠正旧结论：不是 4K30，是 4K60
+
+早期结论（第 10 节前后）"macOS 侧因 PhxFB 驱动限制为 3840x2160@30Hz，Windows 侧可 4K60" **已经不成立**。实测证据：
+
+| 证据 | 数值 | 说明 |
+| --- | --- | --- |
+| `ioreg` PhxFB 属性 | `PhxFBHTotal = 4000`、`PhxFBVTotal = 2222` | OTG0 真实时序 |
+| 反算像素时钟 | 4000 × 2222 × 60 = **533.28 MHz** | 标准 4K60 CVT-RB，必须 HDMI 2.0 才能跑 |
+| `PhxFBRefreshMilliHz` | `60000` | `measureRefresh()` 从 OTG 帧计数器实测 |
+| `debug.phxfb_vbl_n` 增速 | **60/s**（5 s 300 tick） | VBL 定时器锁在 60 |
+| `debug.phxfb_db_flips` 增速 | 56–58/s | 屏幕实际翻页率 |
+
+结论：**固件开机时已经把 HDMI 2.0 的 4K60 CVT-RB 点亮了**，`PhxFB` 是 passthrough，不参与模式设置，只是把固件点的时序读出来上报。旧结论应该改成"4K60 扫描 + 系统不知道自己是 60Hz"。
+
+### 19.2 真正的问题：系统侧刷新率是 0
+
+修前实测：
+
+```
+CGDisplayCopyDisplayMode → refresh: 0.0 Hz
+可选模式列表：只有一个 3840x2160 @0.0
+CVDisplayLink 回调 → 53.0 fps
+```
+
+根因在 `src/phxaccel/accel/phxfb.cpp` 的 `getTimingInfoForDisplayMode()`：它原来直接 `appleTimingID = kIOTimingIDInvalid` 就返回，**一份 detailed timing 都不给**。CoreGraphics 算不出刷新率就报 0，CVDisplayLink 便没有可靠的时间基准，回调落在 53fps 一带。
+
+### 19.3 修法：用实测 OTG 时序合成 detailed timing
+
+```cpp
+const uint32_t ht = fHTotal > fWidth ? fHTotal : 4000;
+const uint32_t vt = fVTotal > fHeight ? fVTotal : 2222;
+const uint32_t mhz = fRefreshMilliHz ? fRefreshMilliHz : 60000;
+dt->pixelClock = ((uint64_t)ht * vt * mhz) / 1000;   // 533 280 000 Hz
+dt->horizontalActive = fWidth;  dt->horizontalBlanking = ht - fWidth;
+dt->verticalActive = fHeight;   dt->verticalBlanking = vt - fHeight;
+dt->numLinks = 1; dt->bitsPerColorComponent = 8;
+info->flags = kIODetailedTimingValid;
+```
+
+数值全部来自开机实测（`fHTotal/fVTotal/fRefreshMilliHz`），不是写死常量；换面板或换时序会自动跟着变。**只改上报，不碰扫描路径**。
+
+### 19.4 重启后的实测结果（2026-12-27 00:01 开机）
+
+| 指标 | 改前 | 改后 |
+| --- | --- | --- |
+| `CVDisplayLink` 回调 | 53.0 fps | **58.7 / 58.7 / 58.8 fps**（连测三次） |
+| `NSScreen.maximumFramesPerSecond` | 60 | **60** |
+| `CGDisplayMode.refreshRate` | 0.0 | **仍是 0.0** |
+| `debug.phxfb_vbl_n` | 60/s | 60/s |
+| 面板时序 | 4000×2222 | 4000×2222 |
+
+### 19.5 `CGDisplayMode.refreshRate` 为什么还是 0（重要，别重复踩）
+
+查 WindowServer 自己持久化的显示记录 `~/Library/Preferences/ByHost/com.apple.windowserver.*.plist`，Mode 字典里**根本没有 refresh 字段**——WindowServer 从 IOFramebuffer 取模式信息时压根不读刷新率，我们填的 `IODisplayModeInformation.refreshRate = 60<<16` 和新的 detailed timing 都被丢掉。
+
+判断：这与 `getAttributeForConnection(kConnectionFlags)` 返回 `kIOConnectionBuiltIn` 有关——WindowServer 对"内置面板"这一类走的是"刷新率未知/可变"分支，因此固定回 0（Apple 自家笔记本屏在现代 macOS 上这个 API 也常返回 0）。这也解释了为什么 `NSScreen.maximumFramesPerSecond` 是 60 而老 API 是 0。
+
+**后果面**：现代 App（走 `NSScreen` / `CVDisplayLink`）拿到的都是 60，已经正常；只有少数用 `CGDisplayModeGetRefreshRate` 兜底的老代码可能仍按 30 走。
+
+### 19.6 未做的实验（评估过，暂不动）
+
+把连接类型从 `kIOConnectionBuiltIn` 改成外部（`kConnectionFlags` 返回 0、`getAppleSense` 的 `displayType` 换 DP/HDMI 类），WindowServer 会走外部显示器分支，`CGDisplayMode.refreshRate` 大概率能变 60。
+
+代价与风险（这就是没做的原因）：
+
+- 要改 kext + 重建 AuxKC + 重启
+- **亮度控制可能失效**：现在走 `AppleBacklightDisplay` + DCN PWRSEQ PWM，标成外部后这条链路可能不再被接管
+- 色彩配置、Night Shift、多显示器检测行为都可能变
+- 收益只覆盖"老 API 兜底 30"那少数场景
+
+### 19.7 本轮资产
+
+| 项 | 位置 / 值 |
+| --- | --- |
+| 新 `PhxAccel` | `/Library/Extensions/PhxAccel.kext`，sha256 前缀 `0a0784b1565ab3f9`（签名校验通过） |
+| 旧 `PhxAccel` 备份 | `UM790-EFI恢复/gpu-stack-20261226-233954/PhxAccel.pre-timing-235019`（`baf1d6d9`） |
+| 整栈备份 | `UM790-EFI恢复/gpu-stack-20261226-233954/gpu-stack.tgz`（49 MB）+ `efi-oc.tgz`（33 KB，OC 的 `PhxBringup.kext` + `config.plist`） |
+| 源码提交 | `0019e6a`（phxfb detailed timing） |
+| 回滚 | `bash ~/Documents/um790-黑苹果/vkfix/rollback-timing.sh` 然后重启 |
+| 测量脚本 | `vkfix/mode.swift`（CG 模式/刷新）、`vkfix/vsync.swift`（CVDisplayLink）、`vkfix/screen.swift`（NSScreen maxFPS） |
+
+**踩坑记录**：`disk0s1` 这种盘号会随开机变化（本轮重启后 macOS 的 EFI 从 `disk0s1` 变成了 `disk1s1`，`disk0s1` 变成 Windows 的 MSR 分区），脚本里挂 EFI 必须按 `diskutil list | grep "EFI EFI"` 动态取，别写死。
+
+### 19.8 如果目标是 4K120（雷鸟鹏7 面板支持）
+
+不是这一层能碰的：`PhxFB` 是 passthrough，完全不写 OTG/DCN 模式设置。要 4K120 得自己实现 DCN 3.1.4 的模式设置 + HDMI 2.1 FRL 链路训练，工程量是几千行量级，和现在这套架构不是一个层次。
