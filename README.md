@@ -7,6 +7,8 @@
 > 补充：2026-12-26 评估 **VCN 硬件解码**，因需关系统卷密封 + 整套 GPU 栈替换，**决定不做**，结论与卡点见第 12 节
 > 补充：2026-12-26 移植上游 **PR #74（NVMTLDriver 用户态）+ PR #76（PhxBringup 页表/预算）**，均已安装生效，全程不碰 AuxKC，见第 13 节
 > 补充：2026-12-26 定位「开机卡一分钟」真因是 **RTC 读错 + NTP 时钟回跳 5h19m**（与驱动无关），修法见 13.4
+> 补充：2026-12-26 移植上游 **PR #85（异步 scanout+VBL 节流）+ #89（BAR0 双缓冲 flip）+ #83（硬件光标）**，并补上 #85 异步路径里缺失的 flip 接入，三项计数均已 1:1 对齐，见第 14 节
+> 注意：`PhxAccel`（显示驱动）**实际从 `/Library/Extensions` 加载**，换 `EFI/OC/Kexts` 无效——见 14.2
 > 硬盘：ZHITAI PC005 256GB = macOS / BIWIN NA80H1M40 1TB = Windows 10
 
 ---
@@ -723,3 +725,78 @@ w32tm /resync
 | 新 PhxBringup 二进制 | `nullarc-build/nullarc/src/phxbringup/build/PhxBringup.kext` | `221a317a…d797d9` |
 | 新 NVMTLDriver 二进制 | `/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver` | `e3d3c623…7b4867d` |
 | 源码树（v0.4.0-alpha + 手工改动） | `/Users/mac/Documents/um790-黑苹果/nullarc-build/{nullarc,Vulkan-Headers,MacKernelSDK-master}` | — |
+
+---
+
+## 14. GPU 栈增强第二批：PR #85 + #89 + #83（2026-12-26，已生效）
+
+### 14.1 结论
+
+| PR | 内容 | 状态 | 验证点 |
+|---|---|---|---|
+| **#85** | 异步 scanout 拷贝 + VBL 节流（`nvrm-accel.cpp`，+238/−8） | 生效 | `debug.nvaccel_iop_async_copy=1`，`iop_async_copies` 与 `iop_ok` 同数增长；`iop_vsync_waits` 增长而 `iop_vsync_late=0` |
+| **#89** | BAR0 双缓冲 flip（192 MiB 后备缓冲 @ `+0xc000000`） | 生效（**补了异步路径的接入**，见 14.4） | `debug.phxfb_db_flips` 与 `iop_ok` **1:1:1**；日志 `doublebuf: DCN 3.1.4 BAR0 back scanout ready at +0xc000000 (MC 0x8000000000 / 0x800c000000, 31 MiB)` |
+| **#83** | 硬件光标（DCN 3.1.4 CURSOR0，`BAR0+0xff00000`） | 生效（**只搬光标，跳过虚拟 VRAM 池**） | `debug.phxfb_hwcursor=1`、`cursor_sets`/`cursor_moves` 增长；日志 `cursor: DCN 3.1.4 hardware cursor ready (BAR0+0xff00000, MC 0x800ff00000, 2x256 KiB)` |
+
+重启后健康：`iop_fail=0`、`iop_blank=0`、`recoveryCount=0`、无 panic；31 MiB 帧拷贝均值约 **1.76 ms**（max 12.4 ms），全在异步线程里做。
+
+### 14.2 关键坑：`PhxAccel` 真正加载的不是 EFI 里那份
+
+前一轮（第 13 节）把 `PhxBringup` 换进 ESP 就生效，于是顺手把 `PhxAccel` 也换进 `EFI/OC/Kexts/`——**完全没效果**：新加的 `debug.phxfb_*` sysctl 一个都不存在，`kextstat` 里 `com.luuumi.PhxAccel` 还挂在老地址。
+
+证据链：
+
+- `kextstat` 地址区间分出两种注入方式：`PhxBringup` 在 `0xffffff8005…`（OpenCore 注入进 boot KC），`PhxAccel` 在 `0xffffff7f96dbc000`（AuxKC / L/E 区间）。
+- `strings /Library/KernelCollections/AuxiliaryKernelExtensions.kc` 里能直接看到 `<string>/Library/Extensions/PhxAccel.kext</string>`。
+- 换掉 `/Library/Extensions/PhxAccel.kext/Contents/MacOS/PhxAccel` 后重启，`debug.phxfb_hwcursor` 等键立刻出现 —— 单向确认。
+
+**结论：更新显示驱动只需替换 `/Library/Extensions/PhxAccel.kext/Contents/MacOS/PhxAccel`（保持原 `Info.plist` 不动），`codesign --force --sign -`，重启。** 重启时系统自己会重建 `AuxiliaryKernelExtensions.kc`（实测 mtime/hash 自己变了），**不需要手工 `kmutil create`**。
+
+顺带记录两条死路（别重复踩）：
+
+- 手工重建 AuxKC 全量会卡在 `'com.apple.driver.AppleCentauriManager' names a dependency on 'com.apple.driver.AppleEmbeddedPCIE', which was not found`（KDK 里有这个 kext 目录也照样报），必须加 `-x -b <id>` 才能在 `-B BootKernelExtensions.kc` 下出产物；但既然系统会自动重建，这条路没必要走。
+- `EFI/OC/Kexts/PhxAccel.kext` 现在放的是 15:02 那版二进制，**不参与加载**，仅当离线备份。
+
+### 14.3 移植清单（源码 `nullarc-build/nullarc`，基线 v0.4.0-alpha）
+
+- `src/phxaccel/accel/nvrm-accel.cpp`：#85 用 `git apply` 干净落地；#89 手工改 `performTransaction()`（`phxGetBackScanout` 优先、失败回退 `askFramebufferForScanout`、sfence 后 `phxFlipScanout`）。
+- `src/phxaccel/accel/phxfb.cpp`：#89 的 `gDoubleBuf`/`gDbFlips` sysctl、alias 字段、`flipScanoutBuf/flipHome/ensureBackAliasMap`、`callPlatformFunction` 两个 case、`displayPower` 断电 flip、`stop()` 先 flip/cursorFree 再放 `fMmio`；#83 的整套 CURSOR0 寄存器 enum、`cursorInit/cursorFree/cursorDisableLocked`、`getAttribute/setCursorImage/setCursorState`、start/stop 挂钩。
+- **刻意跳过** #83 夹带的「虚拟 VRAM 池」（`kVirtVramBase`/`fVirtRange`/`PhxVramToken`/`vramAlloc` 返回 `kva = nullptr` 的分支）：与光标无关，且会改变分配语义。
+- **补了 v0.4.0 缺的两个依赖**：`nvIopSSEBegin/nvIopSSEEnd`（#85 的 `nvAccelIopBlitRows()` 要调，本基线原先把 xmm0–xmm9 的存取内联在 `nvIopRowSSE()` 里）；以及 `stop()` 里 `fMmio` 的释放顺序。
+
+### 14.4 为什么 `db_flips` 一开始是 0：`#89` 是死代码
+
+现象：`doublebuf ... ready` 日志打了，`debug.phxfb_db_flips` 却恒为 0，`iop_ok` 照样涨。
+
+原因：`#85` 的异步路径 `nvAccelIopCopySurfaceNow()` 自己调 `askFramebufferForScanout()`，**把帧直接写进正在扫描的前缓冲，从不经过 #89 的 flip 分支**。而默认 `debug.nvaccel_iop_async_copy=1`，同步路径（唯一带 flip 的那条）几乎不被走到——上游两个 PR 各自成立，合起来却互相抵消。
+
+修法（本地改动，PR 之外）：给异步路径同样加 `phxGetBackScanout` → 写入后备缓冲 → `sfence` → `phxFlipScanout(cookie)` 的流程，并保留 `-phxnodoublebuf` 与 `debug.phxfb_doublebuf=0` 两个后门。改完 `db_flips : iop_ok : iop_async_copies = 1 : 1 : 1`。
+
+顺带把 `ensureBackAliasMap()` 的每个失败分支都加了日志（开关关闭 / 无 alias 视图 / BAR 放不下 / MC 基址读 0 / 映射失败），以后一眼能看出为什么退回单缓冲。
+
+### 14.5 运行时开关（都需 root，或写进 boot-arg）
+
+```bash
+sudo sysctl -w debug.phxfb_doublebuf=0    # 关双缓冲，退回单缓冲拷贝（等价 boot-arg -phxnodoublebuf）
+sudo sysctl -w debug.phxfb_hwcursor=0     # 关硬件光标，退回软件光标（等价 -phxnohwcursor）
+sudo sysctl -w debug.nvaccel_iop_async_copy=0   # 关异步拷贝，走同步 flip 路径
+sysctl debug.phxfb_db_flips debug.phxfb_cursor_sets debug.nvaccel_iop_ok debug.nvaccel_iop_vsync_waits
+```
+
+### 14.6 回滚
+
+| 想退到哪 | 怎么做 |
+|---|---|
+| 只退双缓冲 | boot-arg `-phxnodoublebuf`，或 `sudo sysctl -w debug.phxfb_doublebuf=0` |
+| 只退硬件光标 | boot-arg `-phxnohwcursor`，或 `sudo sysctl -w debug.phxfb_hwcursor=0` |
+| 整层退回 #74/#76 时代的显示驱动 | 把 `phxaccel-Le-backup-20261226-150939/PhxAccel.kext/Contents/MacOS/PhxAccel`（原版 `cbc8fed6…f61bcd`）覆盖回 `/Library/Extensions/PhxAccel.kext/Contents/MacOS/`，`codesign --force --sign -`，重启 |
+| 起不来桌面 | 进 Windows（disk1）从 ESP `EFI恢复工具/auxkc-backup/` 取 `PhxAccel.L-E-orig`，或用 `full-EFI-20261226-134610.tar.gz` 整包还原 |
+
+### 14.7 本节新增的恢复资产
+
+| 资产 | 位置 | SHA256 |
+|---|---|---|
+| 原版 PhxAccel（L/E，Dec 19） | `/Users/mac/Documents/UM790-EFI恢复/phxaccel-Le-backup-20261226-150939/`；ESP `EFI恢复工具/auxkc-backup/PhxAccel.L-E-orig` | `cbc8fed6…f61bcd` |
+| 原版 AuxKC | `/Users/mac/Documents/UM790-EFI恢复/auxkc-20261226-151015/AuxiliaryKernelExtensions.kc.old`；ESP `EFI恢复工具/auxkc-backup/…dbtest-old` | `281d4c5a…0912ff` |
+| 新 PhxAccel（#85+#89+#83，含异步 flip） | `/Library/Extensions/PhxAccel.kext/Contents/MacOS/PhxAccel`（364,912 B，ad-hoc 签名后 `4a9f4f6d…ab0f43`） | 构建产物 `c7df1830…3eb9953` |
+| 构建脚本 | `nullarc/src/phxaccel/build.sh`（`sh build.sh "$PWD/reference/MacKernelSDK"`） | — |
