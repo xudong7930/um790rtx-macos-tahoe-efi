@@ -2,6 +2,7 @@
 
 > 备份时间：2026-12-19 21:29（系统当前处于可正常启动状态）
 > 补充：2026-12-26 加入 **780M 限频方案**（解决"风扇常转 / 机器发烫"），见第 10 节与 [`docs/GPU限频与温度监控.md`](docs/GPU限频与温度监控.md)
+> 补充：2026-12-26 完成 **AppleVTD 与 Wi-Fi 6（HE/ax）实验**，并移除 boot-arg `-nohe`，见第 11 节
 > 硬盘：ZHITAI PC005 256GB = macOS / BIWIN NA80H1M40 1TB = Windows 10
 
 ---
@@ -168,8 +169,10 @@ OC 里已经把 macOS 盘旧 ESP 上的 `Microsoft\Boot\bootmgfw.efi` 改名成 
 ## 5. boot-args（NVRAM → Add → 7C436110-...）
 
 ```
-keepsyms=1 -amfipassbeta -ibtcompatbeta revpatch=sbvmm,cpuname ipc_control_port_options=0 -nohe phxkick=0 wujiexhci=1 amfi=0x80 amfi_get_out_of_my_way=0x1 phxdebug=1 -btleadv -btleadvnodupfilter -itlawdlamsdurx -itlawdlamsdutx
+keepsyms=1 -amfipassbeta -ibtcompatbeta revpatch=sbvmm,cpuname ipc_control_port_options=0 phxkick=0 wujiexhci=1 amfi=0x80 amfi_get_out_of_my_way=0x1 phxdebug=1 -btleadv -btleadvnodupfilter -itlawdlamsdurx -itlawdlamsdutx
 ```
+
+> **2026-12-26 变更**：已删除 `-nohe`。这个参数一直在压制 802.11ax（HE），删掉后附近网络的 HE 能力被正确识别（见第 11.2 节）。
 
 逐项作用：
 
@@ -180,7 +183,7 @@ keepsyms=1 -amfipassbeta -ibtcompatbeta revpatch=sbvmm,cpuname ipc_control_port_
 | `-ibtcompatbeta` | 蓝牙兼容模式（Intel BT 用） |
 | `revpatch=sbvmm,cpuname` | RestrictEvents：显示正确 CPU 名、绕过机型限制 |
 | `ipc_control_port_options=0` | AMD 平台必需 |
-| `-nohe` | 关闭 hibernation 相关 |
+| `-nohe` | ~~关闭 hibernation 相关~~ **已于 2026-12-26 移除**：它实际压制的是 802.11ax/HE，删掉后 Wi-Fi 6 能力才被识别（见 11.2） |
 | `phxkick=0` / `wujiexhci=1` | USB 控制器补丁参数（XHCI kick 关闭 / 无界 XHCI 开启） |
 | `amfi=0x80` / `amfi_get_out_of_my_way=0x1` | 关 AMFI（允许未签名 kext） |
 | `phxdebug=1` | ⚠️ **Phx\* 诊断 kext 的日志开关，每开一次机往 ESP 写约 3 MB LOGS**，排错结束建议删掉 |
@@ -259,7 +262,7 @@ sudo rm -rf "/Volumes/EFI/\$Recycle.Bin"
 
 1. **蓝牙控制器不注册**：USB 里能看到 `8087:0032`，`IntelBluetoothFirmware` 也绑上了，但 `IOBluetoothHostController` 从不生成，`bluetoothd` 崩溃后被 corpse 回收 → `system_profiler SPBluetoothDataType` 为空。26 上暂无可靠方案。
 2. **AirDrop 速度**：走 AWDL 点对点，**不依赖路由器**；但连着 Wi-Fi 时 AWDL 被 Infra 抢占（只共享 6 信道），要跑满得先断 Wi-Fi。路由器 5G 用 149 / 80MHz 只是让固件放开这个信道。
-3. **睡眠完全关闭**：`sleep 0`、`hibernatemode 0`。黑苹果常规做法，需要的话 `sudo pmset -a sleep 10`。
+3. **睡眠完全关闭**：`sleep 0`、`hibernatemode 0`、`displaysleep 0`、`powernap 0` 全为 0。**截至 2026-12-26 从未真实触发过睡眠，属未验证状态**，不是「已知坏」而是「没试过」。想验证：`sudo pmset sleepnow`，能正常唤醒再考虑 `sudo pmset -a sleep 10`。注意 nullarc 上游 PR #71 修的是 `WindowServer MachineState=6` 的 display sleep/wake 死锁，本机版本尚未包含。
 4. **登录密码 / 自动登录不在这份备份里**：密码是系统层的事，重装后要重设；自动登录靠 `/etc/kcpassword` + `com.apple.loginwindow autoLoginUser`，也是系统文件，EFI 里没有。
 
 ---
@@ -356,3 +359,84 @@ bash -n /Users/Shared/gpu/phxboot.sh
 EC `0x08` 是 Windows 侧专用槽，**macOS 下恒 0**，别读它。
 
 风扇曲线（EC `0x13–0x27`，静态）：温度 `16/18/21/28/32/33/51 °C` ↔ 占空比 `45/54/66/76/88/93/100%`。**51 °C 即满转**，这就是改之前风扇必转的原因。
+
+---
+
+## 11. AppleVTD 与 Wi-Fi 6（HE/ax）实验（2026-12-26）
+
+### 11.1 `DisableIoMapper` 改成 `false`（开 AppleVTD）：无效，已回滚
+
+参照同硬件配置（机械革命无界14 Pro，7840HS + 780M，`DisableIoMapper=false`）做了对照实验。
+
+**结果：能正常开机，无 panic，但 AppleVTD 根本没被创建。**
+
+三条证据：
+
+```bash
+ioreg -rc AppleVTD                       # 空输出（0 个实例）
+ioreg -l | grep -o "AppleVTD"            # 只在 IOKitDiagnostics 类名表里出现，且 "AppleVTD"=0
+log show --last 15m --predicate 'eventMessage CONTAINS[c] "vtd"'
+#   (IOPCIFamily) [addMemoryRange()] AppleVTD is not yet installed as gSystem
+```
+
+根因：**`DMAR` 是 Intel 的 IOMMU 描述表，`IVRS` 是 AMD 的**。本机 ACPI 里两张表一张都没有，`AppleACPIPlatform` 在 probe 阶段拿不到描述就整个跳过，连对象都不创建。
+
+结论：`DisableIoMapper` 在 AMD 平台上是**空转开关**，`true` / `false` 对这台机器完全等效。已回滚为 `true`，SHA256 与备份逐字节一致。
+
+> 顺带确认：USB4 控制器 `pci1022,1668` / `1669`（NHI0/NHI1）依然是零驱动绑定，`AppleThunderbolt` 一个节点都不加载。开 VTD 也救不了。
+
+### 11.2 移除 boot-arg `-nohe`：Wi-Fi 6 能力被打开
+
+这个参数一直被当成「关 hibernation」，实际压的是 **802.11ax（HE）**。
+
+改前 / 改后的 `system_profiler SPAirPortDataType | grep "PHY Mode"`：
+
+| | 报 `ax` 的条目数 | 明细 |
+|---|---|---|
+| 改前 | 1 | `802.11a/n/ac/ax` ×1 |
+| 改后 | **4** | `802.11b/g/n/ac/ax` ×2（2.4G）、`802.11a/n/ac/ax` ×2（5G） |
+
+但当前连接仍是 ac：
+
+```
+PHY Mode: 802.11ac
+Channel: 149 (5GHz, 80MHz)
+Transmit Rate: 867 Mbps      ← ac 2×2 80MHz MCS9 的理论上限
+MCS Index: 9
+```
+
+**867 Mbps 已经是满分，说明瓶颈不在 Mac 侧，在路由器**——当前 AP 是 Wi-Fi 5 的。
+
+| 模式 | 带宽 | 理论速率 |
+|---|---|---|
+| ac 2×2（现在） | 80MHz | 867 Mbps（已跑满） |
+| ax 2×2 | 80MHz | 1201 Mbps |
+| ax 2×2 | 160MHz | 2402 Mbps |
+
+要吃 ax 收益必须换 Wi-Fi 6 路由器。**注意带宽比协议版本更值钱**：连一个 `ax 20MHz` 的 AP 只有 143 Mbps，比现在 867 还慢。
+
+> `Supported PHY Modes: 802.11 a/b/g/n/ac` 这行不跟着变，是 ForbiddenItlwm 0.7.0 的静态声明没更新，属显示问题，以各网络的 `PHY Mode` 为准。
+
+### 11.3 磁盘编号会变（务必注意）
+
+同一天内两次挂载 ESP，盘号对调了：
+
+```
+第一次：disk0 = Windows(1TB)   disk1 = macOS(256GB)   → EFI = disk1s1
+重启后：disk0 = macOS(256GB)   disk1 = Windows(1TB)   → EFI = disk0s1
+```
+
+**永远不要写死 `disk0s1` 这类编号**，每次用 `diskutil list` 现查，或按「209.7 MB + 里面有 `EFI/OC`」识别。
+
+### 11.4 Windows 侧 EFI 一键恢复包
+
+位置：`/Users/mac/Documents/UM790-EFI恢复/`，同时复制到 EFI 分区的 `EFI恢复工具/`（Windows 挂载 ESP 后可直接运行）。
+
+| 文件 | 作用 |
+|---|---|
+| `恢复EFI配置.bat` | 双击即请求管理员权限 |
+| `restore-efi.ps1` | 按 GPT 类型 GUID `c12a7328-f81f-11d2-ba4b-00a0c93ec93b` 扫描所有 ESP，找含 `EFI\OC\config.plist` 的那个，把 `config.plist.bak.vtd-*` 写回；当前坏配置先另存为 `config.plist.broken-时间戳`；最后做 plist 文件头校验 |
+| `手动恢复说明.txt` | 脚本失效时的兜底（磁盘管理图形操作 / diskpart assign letter） |
+| `config.plist.orig-vtd-20261226-130818` | 原始备份（**含三码，勿外传**） |
+
+设计要点：**不依赖盘号**（正是为了应对 11.3），识别靠 GUID 类型 + 内容特征。
