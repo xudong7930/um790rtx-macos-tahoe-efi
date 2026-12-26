@@ -941,3 +941,23 @@ touch /Users/Shared/gpu/phxboot-m2
 失败即降级，不动 modifier 语义：捕获 `VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT`，去掉 modifier 链用 `VK_IMAGE_TILING_LINEAR` 重建，再用 `vkGetImageSubresourceLayout` 核对驱动给的 `rowPitch`/`offset` 与应用的 `bytesPerRow` 一致才接受（与现有的 `!g_linmod` 分支同一判据）；不一致则销毁并照原样失败，不制造静默错图。
 
 只改用户态 `NVMTLDriver`，不重启系统，重启豆包即可验证。
+
+### 16.4 部署与验证（2026-12-26 17:40 起）
+
+已把 A 方案编进用户态 `NVMTLDriver` 并替换 `/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver`（旧版本备份在 `UM790-EFI恢复/NVMTLDriver.pre-drmext-<时间戳>`，同时保留 `NVMTLDriver.pre-pr74`）：
+
+| 项 | 值 |
+| --- | --- |
+| 部署后二进制 sha256 前 16 位 | `e7d491880a782574` |
+| 大小 | 1,575,504 B（与 #74 版同尺寸，仅代码段内容不同） |
+| 部署后二进制里的新日志串 | `rebuilt as plain LINEAR` 存在（`strings` 命中 1 次） |
+| 需重启什么 | 只是用户态驱动，**重启 App 即可**，不用重启系统/AuxKC |
+
+验证要点：
+
+1. 老进程（部署前就启动的豆包、Safari 等）仍然映射旧 dylib，**必须重启 App** 才会走新路径。
+2. 新进程里初始化会打印 `vk: VK_EXT_image_drm_format_modifier present - a buffer texture's row pitch is the app's own bytesPerRow (explicit DRM linear layout)`，可据此确认新库已加载。
+3. 部署后 17:41–18:10 窗口内 `vkCreateImage(buffer texture) -> -1000158000` **没有新增**（这段时间新起的 Safari、ControlCenter 都走通了 256×256 pitch 1024 的 buffer texture 路径），日志里也没出现降级行——说明这批新进程本来就没触发坏路径。
+4. 最终的针对性复现仍要落在豆包：由 191 次/窗口的失败源自己重开一次，才能看到 `buffer texture: … rebuilt as plain LINEAR` 或 `LINEAR tried pitch …`（后者代表驱动给的 pitch 与应用 `bytesPerRow` 不一致，会照原样失败，属预期保护）。
+
+排查注意事项（踩过的坑）：`log show --last Nm` 与 `--start/--end` 在本机对 `CONTAINS` 谓词的过滤并不可靠，会把窗口外的老条目一起带出来；判断"有没有新增"一定要看每行自带的时间戳，不能只看 `wc -l` 的计数。
