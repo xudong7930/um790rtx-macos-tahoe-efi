@@ -961,3 +961,30 @@ touch /Users/Shared/gpu/phxboot-m2
 4. 最终的针对性复现仍要落在豆包：由 191 次/窗口的失败源自己重开一次，才能看到 `buffer texture: … rebuilt as plain LINEAR` 或 `LINEAR tried pitch …`（后者代表驱动给的 pitch 与应用 `bytesPerRow` 不一致，会照原样失败，属预期保护）。
 
 排查注意事项（踩过的坑）：`log show --last Nm` 与 `--start/--end` 在本机对 `CONTAINS` 谓词的过滤并不可靠，会把窗口外的老条目一起带出来；判断"有没有新增"一定要看每行自带的时间戳，不能只看 `wc -l` 的计数。
+
+### 16.5 真正的失败形态：行距不是 256 的倍数（2026-12-26 18:31 定案）
+
+重启豆包复现后，失败样本跟 256×256/1024 那个假设**不是同一类**：
+
+| 样本 | 行距 | 是否能被别名 |
+| --- | --- | --- |
+| 300×150 VkFormat 44 | 1216 B | 否（1216 % 256 = 192） |
+| 2000×200 VkFormat 44 | 8000 B | 否（8000 % 256 = 64） |
+| 256×256 / 3840×480 | 1024 / 15360 B | 能（都是 256 的倍数，本来就走 modifier 成功） |
+
+结论：RADV 只对 **256 B 对齐**的行距提供线性别名（无论走不走 modifier），所以 A 方案（降级 plain LINEAR）对这些行距**注定拿不到同 pitch**，`vkGetImageSubresourceLayout` 的校验会正确地拒绝——不是校验错，是这条路本身不存在。
+
+**最终改法（已生效）**：在 `nvmtl_vk_image_create_buffer_alias_lifetime_body()` 里加一道前置判断，`g_linmod && row_pitch % 256` 直接快速返回 -1，让调用方既有的兜底接管——`NVMTLObjects.m` / `NVMTLDevice.m` 里本来就有"私有图 + 每次使用时由 GPU 在 IOSurface 的导入页之间拷贝"的通道（日志 `item 7: surface … -> a private image, copied in and out by the GPU over the surface's imported pages`）。这样不再先付一次注定失败的 `vkCreateImage`，纹理也不会变成 nil。
+
+**18:31 重启豆包后的实测（窗口 18:31:31–18:34:18）**：
+
+| 指标 | 结果 |
+| --- | --- |
+| `vkCreateImage(buffer texture) -> -1000158000` | **0 次**（改前同一窗口 8 次、更早 527 次/10 分钟） |
+| 256 对齐快速拒绝 | 11 次（每次一行日志，不再调用 RADV） |
+| 私有图兜底接管 | 23 次（`surface … 300x150 … a private image`） |
+| 部署后驱动 sha256 前缀 | `601e9101`（含 `not a multiple of 256 B` 新串） |
+
+代价：这些非 256 对齐的小 tile（Chromium canvas 的 300×150、2000×200）从零拷贝别名变成 GPU 双拷，属可接受的正确性优先；想再追回零拷贝，只能改 RADV 的线性行距约束，不在用户态可做范围内。
+
+**远程重启豆包的办法**（本次验证用的）：脚本 `/Users/mac/Documents/um790-黑苹果/vkfix/verify2.sh`，用 `launchctl bootstrap gui/$(id -u) <plist>` 托管执行，这样豆包退出不会连带杀掉脚本；跑完记得 `launchctl bootout` 并删掉 `~/Library/LaunchAgents/` 里的 plist，否则每次登录都会重启豆包。另外提权在无人应答时用 `echo <密码> | sudo -S` 比 `osascript … with administrator privileges` 可靠（后者会弹 SecurityAgent 框，远程没人点就卡住）。
