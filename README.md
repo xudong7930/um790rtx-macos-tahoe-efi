@@ -988,3 +988,27 @@ touch /Users/Shared/gpu/phxboot-m2
 代价：这些非 256 对齐的小 tile（Chromium canvas 的 300×150、2000×200）从零拷贝别名变成 GPU 双拷，属可接受的正确性优先；想再追回零拷贝，只能改 RADV 的线性行距约束，不在用户态可做范围内。
 
 **远程重启豆包的办法**（本次验证用的）：脚本 `/Users/mac/Documents/um790-黑苹果/vkfix/verify2.sh`，用 `launchctl bootstrap gui/$(id -u) <plist>` 托管执行，这样豆包退出不会连带杀掉脚本；跑完记得 `launchctl bootout` 并删掉 `~/Library/LaunchAgents/` 里的 plist，否则每次登录都会重启豆包。另外提权在无人应答时用 `echo <密码> | sudo -S` 比 `osascript … with administrator privileges` 可靠（后者会弹 SecurityAgent 框，远程没人点就卡住）。
+
+## 17. 第三批上游移植：#69 + #68 + #90（2026-12-26 19:0x）
+
+| PR | 内容 | 落地方式 | 状态 |
+| --- | --- | --- | --- |
+| #69 | phxboot 先等 `debug.nvaccelfb` 出现再 arm 帧缓冲，避免"NMXAccel 起了但 sysctl 还没发布"就判定启动失败 | 仓库 `tools/phxctl/phxboot.sh` + 安装位置 `/Users/Shared/gpu/phxboot.sh`（两处 hunk 因本地已有改动，手工等价替换） | 已生效（下次开机生效） |
+| #68 | AIR 里 `air.static_init` 的函数常量预特化 + ipsccp/sccp/adce，专治 CoreAnimation `ogl_metal_uber` 那类 694 KB IR（原每次 miss 6–7.7 s、吐 685 KB SPIR-V） | `NVMTLLibraryLoad.m` +543 行（`Makefile` 的测试挂钩因本机 Makefile 结构不同跳过，测试脚本已落盘） | 已编译部署，未触发 |
+| #90 | 描述符写入走位掩码 + 密集栈数组 + `max_tex` 快照，address table 只填实际绑定的纹理槽 | `nvmtl_vk.c`（干净应用，无冲突） | 已生效 |
+
+部署与验证：
+
+- 新驱动 sha256 前缀 `641aa0978ed31703`，1,558,080 B；旧版（`601e9101`）备份在 `UM790-EFI恢复/NVMTLDriver.pre-68-90-20261226-190326`。
+- 19:03 重启豆包后（新 pid 6625）实测窗口 19:03:40–19:11：
+
+| 指标 | 结果 |
+| --- | --- |
+| `vkCreateImage(buffer texture) -> -1000158000` | 0 |
+| 非 256 对齐快速拒绝 → 私有图兜底 | 8 → 8（1:1，说明每个都接住了） |
+| `debug.nvaccel_iop_fail` | 0 |
+| `debug.phxfb_db_flips` = `debug.nvaccel_iop_ok` | 220,007 = 220,007 |
+| `debug.phxfb_hwcursor` / `debug.phx_gfx_gating` | 1 / 1 |
+| 崩溃/异常 | 无 |
+
+**#68 为什么这次没看到效果**：它只对"含 `air.static_init` 的 AIR 模块"生效，本机命中者就是 CoreAnimation 那个 uber shader；而翻译结果有磁盘缓存，缓存命中时根本不走编译，所以日志里 `fc dce` 只有我自己 grep 的那两行。要真正量它，需要在**清掉 shader 缓存后重启 WindowServer**（等价于注销重登）跑一次冷编译——远程环境下会断会话，留到下次本人在机器前做。
