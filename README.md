@@ -9,6 +9,8 @@
 > 补充：2026-12-26 定位「开机卡一分钟」真因是 **RTC 读错 + NTP 时钟回跳 5h19m**（与驱动无关），修法见 13.4
 > 补充：2026-12-26 移植上游 **PR #85（异步 scanout+VBL 节流）+ #89（BAR0 双缓冲 flip）+ #83（硬件光标）**，并补上 #85 异步路径里缺失的 flip 接入，三项计数均已 1:1 对齐，见第 14 节
 > 注意：`PhxAccel`（显示驱动）**实际从 `/Library/Extensions` 加载**，换 `EFI/OC/Kexts` 无效——见 14.2
+> 补充：2026-12-26 移植上游 **PR #81（GC 11.0.1 时钟门控 + 空闲降频，跳过 CPPC）+ #88（微秒级 fence 等待）**，`#70` 无需、`#71` 评估后不做，见第 15 节
+> 警告：**换 GPU kext 后重启前必须确认上一次 `phxboot` 已跑完**（`tail -3 /var/log/phxboot.log` 出现 `done`），否则会触发它的自杀开关，之后每次开机都跳过全部 arming，桌面变成"画面正常但极卡"的软渲染——见 15.5
 > 硬盘：ZHITAI PC005 256GB = macOS / BIWIN NA80H1M40 1TB = Windows 10
 
 ---
@@ -800,3 +802,103 @@ sysctl debug.phxfb_db_flips debug.phxfb_cursor_sets debug.nvaccel_iop_ok debug.n
 | 原版 AuxKC | `/Users/mac/Documents/UM790-EFI恢复/auxkc-20261226-151015/AuxiliaryKernelExtensions.kc.old`；ESP `EFI恢复工具/auxkc-backup/…dbtest-old` | `281d4c5a…0912ff` |
 | 新 PhxAccel（#85+#89+#83，含异步 flip） | `/Library/Extensions/PhxAccel.kext/Contents/MacOS/PhxAccel`（364,912 B，ad-hoc 签名后 `4a9f4f6d…ab0f43`） | 构建产物 `c7df1830…3eb9953` |
 | 构建脚本 | `nullarc/src/phxaccel/build.sh`（`sh build.sh "$PWD/reference/MacKernelSDK"`） | — |
+
+---
+
+## 15. GPU 栈第三批：PR #81（GC 时钟门控 + 空闲降频）+ #88（微秒级 fence 等待）（2026-12-26，已生效）
+
+同一批评估了四个上游 PR，最终**装两个、跳一个、无需一个**：
+
+| PR | 内容 | 处置 | 原因 |
+|---|---|---|---|
+| #81 | PhxBringup: GC 11.0.1 CG/CGPG 门控 + 空闲 GFXCLK 降频 + AMD CPPC boost | **部分移植**（跳过 CPPC 段） | EFI 里已有专用 `PhxCPPC.kext` 在写 CPPC MSR，两处争写会互相打架 |
+| #88 | PhxBringup: 微秒级 fence 等待（spin → 睡到 deadline） | **全量移植** | 替换原来 50 µs `IODelay` / 1 ms `IOSleep` 阶梯轮询 |
+| #70 | PhxBringup: `joinPMtree` | **无需移植** | v0.4.0-alpha 基线里本来就是 `provider->joinPMtree(this)` |
+| #71 | phxfb: 显示睡眠/唤醒 `MachineState=6` 死锁修复 | **不移植** | 本机 `displaysleep=0` 从不睡屏，收益无法验证；而它要删掉 `kIOFBNotifyDidPowerOn/WillPowerOff` 与 `familyDidWake()`，一旦以后开显示睡眠就没有唤醒通路了 |
+
+### 15.1 #81 实装范围
+
+只取"时钟/电源门控 + 空闲降频"，寄存器与序列照 Linux `gfx_v11_0.c` 的 IP_VERSION(11,0,1)：
+
+- `kRegRlcCgttMgcgOverride`(0xa000+0x4c48) 清 `0x33e`、`kRegRlcCgcgCglsCtrl`(0x4c49)=`0x363f`、`kRegCpRbWptrPollCntl`(0x1260+0x0f62)=`0x00900100`、`kRegCpIntCntl`(0x1de9)/`kRegCpIntCntlRing0`(0x1e0a) 置 idle 位、`kRegSdma0RlcCgcgCtrl`(0x1260+0x005c) 置 FG CG、`kRegRlcPgCntl`(0xa000+0x4c43) 置 CGPG、`kRegRlcPgDelay3`(0x4c78)=`0x1388`；全程包在 RLC safe mode 里（写 3 → 轮询落 sAFE_MODE 位 → 写完写 1）。
+- **不做 GFXOFF**：PhxBringup 的 VMID flush / program 访问会直接读 GC 寄存器，一进 GFXOFF 就挂。
+- 触发点：`adoptQueue()` 里 `qi == 1`（gfx 队列）成功入队后调一次 `enableGfxClockGating()`。
+- 空闲降频：`hangTick()`（500 ms）里跑 `gfxClockCheck()`；队列全空且距最后一次提交超过 `debug.phx_gfx_idle_ms` 就 `SetSoftMaxGfxClk(800)` + `SetHardMinFclkByFreq(0)`；`gpuSubmit()` 末尾把 `gfxClockIdle` 交换回 0 并 `thread_call_enter(gfxBoostCall)` 恢复。
+
+### 15.2 ⚠️ 与 phxboot 的 1100 MHz 上限冲突（必读）
+
+`/Users/Shared/gpu/phxboot.sh` 每次开机收尾都会 `GFX soft-max set to 1100 MHz`（第 10 节的控温手段）。上游 #81 的 boost 写的是 `SetSoftMaxGfxClk(0xFFFF)`＝**无上限**，会把 1100 顶上天的限频悄悄拆掉。
+
+本机改成三档，互不越权：
+
+| sysctl | 默认 | 含义 |
+|---|---|---|
+| `debug.phx_gfx_active_mhz` | **1100** | 提交时恢复的 SoftMax（与 phxboot 一致；设 0 才回到 0xFFFF） |
+| `debug.phx_gfx_idle_mhz` | 800 | 空闲时降到的 SoftMax（设 0 关掉降频） |
+| `debug.phx_gfx_idle_ms` | 500 | 空闲判定阈值 |
+| `debug.phx_gfx_cg` | 1 | 是否做门控 |
+| `debug.phx_fclk_active_mhz` | 1600 | 忙时 HardMin FCLK（0 = SMU 自调） |
+| `debug.phx_wait_spin_us` / `_step_us` | 150 / 200 | #88 的 spin 时长与睡眠步长（>4 ms 后步长自动提到 500 µs） |
+
+boot-arg 后门（门控出问题时不必重编译）：`-phxnogfxcg`（关 CG）、`-phxnoidleclk`（不碰时钟上限）。
+
+### 15.3 移植要点（基线是 `v0.4.0-alpha`，上游 diff 直接 apply 会失败）
+
+- `#88` 的 `isStopped()` 在本基线**不存在**（没有 `stopped` 原子量），实现里改用 `hangStop` 判断。
+- `#81` 的 `smuMessage` / `PHX_PPSMC_SetSoftMaxGfxClk` / `SetHardMinFclkByFreq` / `SetSoftMaxFclkByFreq` 基线已有，直接复用。
+- `#81` 的 thread_call 生命周期：`start()` 里 allocate，`stop()` 里把 `hangStop = true` 提到两个 `thread_call_cancel_wait` 之前，先 cancel/free `hangCall` 再 free `gfxBoostCall`。
+- 新 sysctl 的注册/反注册都挂在 `newUserClient()` 那段 `gSysctlUp` 块上，`stop()` 里对应增加反注册，否则 kext unload 会留下悬空 oid。
+
+### 15.4 本机实测（2026-12-26 17:24 开机，phxboot 全流程正常）
+
+```
+debug.phx_gfx_gating: 1          # 门控已下发
+debug.phx_gfx_gating_calls: 1    # gfx 队列入队时跑了一次
+debug.phx_gfx_idle_down: 3       # 空闲降频 3 次
+debug.phx_gfx_boost_up: 3        # 提交时抬回 3 次
+debug.phx_gfx_smu_resp: 1        # SMU 每次都回 ok
+debug.nvaccel_iop_ok: 3401   debug.phxfb_db_flips: 3401   debug.nvaccel_iop_fail: 0
+debug.nvaccel_iop_copy_us: 1353   max 12172   vsync_waits: 3520   vsync_late: 0
+phx-cpu-temp: 41 °C（此前同负载 47 °C）
+```
+
+`iop_ok : db_flips` 仍是 1:1，说明上批的 BAR0 双缓冲 flip 没被这批改坏。
+
+### 15.5 ⚠️ 大坑：phxboot 的"自杀开关"，重启时机不对会让桌面退回软渲染
+
+`phxboot.sh` 有三个自锁文件，踩了会**连续几次开机什么都不做**，表现不是黑屏而是"**画面正常但极卡**"（WindowServer 用 CPU 合成，占 150–190% CPU）：
+
+| 路径 | 作用 |
+|---|---|
+| `/var/db/phxboot.pending` | 开机时 touch，脚本跑完才删；**下次开机看到它就判定"上次没跑完"** |
+| `/Users/Shared/gpu/phxboot-off` | 自杀开关；上一条成立时被 `touch`，之后每次开机只打印 `kill switch present: nothing to do` |
+| `/Users/Shared/gpu/phxboot-m2` | 允许 PhxAMDFB 接管面板的标记，被删就退回固件帧缓冲 |
+
+本次事故链：15:56:48 开机脚本还在跑（它要监控 WindowServer 90 s），**15:58 我们就重启去部署新 kext** → 15:58:32 那次开机判定"未完成"，写 off 开关 + `nvram -d phxfb-boot` → 15:59、16:24 两次开机全部跳过，`full.sh kiqsched`、`mesboot claim`、`debug.nvaccel_iop*`、`debug.nvaccel_vsync/sse`、allow 列表全都没执行，于是 `debug.nvaccel_*` sysctl 整个不存在、`debug.phxfb_db_flips` 恒 0。
+
+**换 GPU 栈后要重启时，先确认上一次 phxboot 真的跑完了**：
+
+```bash
+tail -3 /var/log/phxboot.log     # 出现 "done HH:MM:SS" 才算完
+ls -l /var/db/phxboot.pending    # 不该存在
+```
+
+已经踩了就这样救（root）：
+
+```bash
+rm -f /Users/Shared/gpu/phxboot-off /var/db/phxboot.pending
+touch /Users/Shared/gpu/phxboot-m2
+# 然后正常重启，phxboot 会重新走完整流程并把 nvram phxfb-boot 重新武装
+```
+
+判据：`sysctl debug.nvaccel_iop_ok` 存在且随 `debug.phxfb_db_flips` 同步增长 ＝ 这次开机 arm 成功。
+
+### 15.6 回滚
+
+| 方式 | 操作 |
+|---|---|
+| 只关新功能（最轻） | `sysctl -w debug.phx_gfx_cg=0 debug.phx_gfx_idle_mhz=0`（下次重启前有效；持久化就加 boot-arg `-phxnogfxcg -phxnoidleclk`） |
+| 回到 #81/#88 之前 | 把 `/Users/mac/Documents/UM790-EFI恢复/phxbringup-backup-20261226-155757/PhxBringup.kext`（`bc3f94…`，含 #81/#88、无诊断计数器）或 `phxbringup-backup-20261226-154357`（`221a317a…`，仅 #76）拷回 ESP `EFI/OC/Kexts/PhxBringup.kext/Contents/MacOS/PhxBringup` |
+| PhxAccel 一并回退 | 见 14.6 |
+
+当前生效的 PhxBringup：`f397a061e7cf13e9624ffc7f9e691522bf9312586a07d629f07f74072a3be986`（79,680 B，含 #76+#81+#88+诊断计数器+1100 上限修正）。
