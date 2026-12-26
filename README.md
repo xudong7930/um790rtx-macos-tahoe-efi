@@ -1079,3 +1079,20 @@ sudo cp /Users/mac/Documents/UM790-EFI恢复/phxbringup-backup-20261226-233221/P
         /Volumes/EFI/EFI/OC/Kexts/PhxBringup.kext/Contents/MacOS/PhxBringup
 sudo chmod 755 /Volumes/EFI/EFI/OC/Kexts/PhxBringup.kext/Contents/MacOS/PhxBringup
 ```
+
+### 18.6 第四批重启验证（23:36:05 开机）
+
+| 项 | 结果 |
+| --- | --- |
+| arm / done | 23:36:19 释放，`done 23:37:50`，`phxfb-boot 1` |
+| `PhxBringup` 加载 | `org.drip.PhxBringup (1.0.0)`、`com.luuumi.PhxAccel (0.1)` 均在 `kmutil showloaded` |
+| 新驱动 | `759bbd2e27b075ce` 生效 |
+| `nvaccel_iop_ok` = `db_flips` | 1446 = 1446（`iop_fail` 0） |
+| `vsync_waits` / `vsync_late` | 1424 / **0** |
+| `iop_copy_us` 累计 | 1371 µs / 1446 帧（**<1 µs/帧**，显示路径已无主机拷贝） |
+| `-1000158000` | 0 |
+| 非 256 对齐快速拒绝 → 私有图兜底 | 23 → 23（1:1，`300x150 row 1216`、`2000x200 row 8000` 都走兜底） |
+| #75 多平面导入 | 已走通：`newTextureWithDescriptor:iosurface:… plane:0 (3840x480 fmt 80)` |
+| 崩溃 / 渲染报错 | 无（`lazy air` 解码 0 failed） |
+
+结论：#66+#75 无回归，#75 的多平面 IOSurface 导入与命令缓冲内 host 上传路径实际被 Doubao / WindowServer 命中。`copy_us` 已低到 <1 µs/帧，说明"非 256 行距走双拷"的开销在本机不是瓶颈——后续不必再为这条路径优化。
