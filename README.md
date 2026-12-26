@@ -902,3 +902,42 @@ touch /Users/Shared/gpu/phxboot-m2
 | PhxAccel 一并回退 | 见 14.6 |
 
 当前生效的 PhxBringup：`f397a061e7cf13e9624ffc7f9e691522bf9312586a07d629f07f74072a3be986`（79,680 B，含 #76+#81+#88+诊断计数器+1100 上限修正）。
+
+---
+
+## 16. 玻璃/透明效果与 `vkCreateImage(buffer texture) -> -1000158000` 根因（2026-12-26）
+
+### 16.1 玻璃/透明：之前是被设置关掉的，现已保留开启
+
+`defaults read com.apple.universalaccess reduceTransparency` 原本是 **1**（降低透明度，推测是早前为减 GPU 合成压力设的），所有材质退化成不透明灰板：窗口灰底、菜单栏实心黑、Dock 无玻璃。
+
+改成 `0` 并 `killall Dock` 后（持久化，重启保持）：
+
+- Dock / 输入法候选窗有真实玻璃：壁纸透过来并被压平（模糊在工作）
+- Finder 深色侧栏看起来仍很实，是 Tahoe 深色材质本身不透明，不是驱动缺陷
+- 另有 `reduceMotion=1`（减弱动态效果），窗口缩放动画与玻璃液体变形动效仍是关的
+
+代价：WindowServer 每帧多做模糊合成，4K 下 GPU 压力更大，也更频繁地走 16.2 那条 buffer-texture 路径。
+
+截图留档：`/Users/mac/Documents/um790-黑苹果/玻璃效果检查-20261226/`
+
+### 16.2 `vkCreateImage(buffer texture) -> -1000158000` 是什么
+
+`-1000158000` = **`VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT`**（`vulkan_core.h:174`）。
+
+链路：豆包 / QQ / Chromium 系用 Metal 后端画界面 → `NVMTLDriver.bundle` 把 Metal 纹理翻译成 Vulkan → RADV/780M。
+
+出问题的具体位置是 `nullarc/src/nmplugin/nvmtl_vk.c` 的 `nvmtl_vk_image_create_buffer_alias_lifetime_body()`（约 7524–7612 行），即"**把一块 buffer 当成纹理别名**"的路径：
+
+1. 应用给一张 256×256、`VkFormat 44`（`B8G8R8A8_UNORM`）、`bytesPerRow=1024`、可采样+可渲染的纹理，内存挂在一块已有 buffer 上。
+2. NVMTL 建 `VkImage` 时用 `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` + `VkImageDrmFormatModifierExplicitCreateInfoEXT`，把应用的 `rowPitch=1024`、`offset=0` 原样作为 plane layout 传下去（7570 行）。
+3. RADV 判定该 plane layout 在这个 modifier 下非法 → 返回 `-1000158000`。
+4. 纹理没建出来 → 该 surface 既不能采样也不能当渲染目标 → 应用降级/重建，表现就是豆包窗口色块、错层、残影。
+
+频次：2026-12-26 实测近 10 分钟 **527 次**，多发生在滚动、悬停、下拉、改窗口大小时；开透明后会更密集（模糊需要额外临时纹理）。
+
+### 16.3 修法（A 方案，待实施）
+
+失败即降级，不动 modifier 语义：捕获 `VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT`，去掉 modifier 链用 `VK_IMAGE_TILING_LINEAR` 重建，再用 `vkGetImageSubresourceLayout` 核对驱动给的 `rowPitch`/`offset` 与应用的 `bytesPerRow` 一致才接受（与现有的 `!g_linmod` 分支同一判据）；不一致则销毁并照原样失败，不制造静默错图。
+
+只改用户态 `NVMTLDriver`，不重启系统，重启豆包即可验证。
