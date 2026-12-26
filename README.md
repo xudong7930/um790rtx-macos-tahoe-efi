@@ -4,6 +4,7 @@
 > 补充：2026-12-26 加入 **780M 限频方案**（解决"风扇常转 / 机器发烫"），见第 10 节与 [`docs/GPU限频与温度监控.md`](docs/GPU限频与温度监控.md)
 > 补充：2026-12-26 完成 **AppleVTD 与 Wi-Fi 6（HE/ax）实验**，并移除 boot-arg `-nohe`，见第 11 节
 > 补充：2026-12-26 完成 **Wi-Fi 提速实测**（5GHz 改信道 36 + 160MHz，867 → 1170 Mbps），见 11.5
+> 补充：2026-12-26 评估 **VCN 硬件解码**，因需关系统卷密封 + 整套 GPU 栈替换，**决定不做**，结论与卡点见第 12 节
 > 硬盘：ZHITAI PC005 256GB = macOS / BIWIN NA80H1M40 1TB = Windows 10
 
 ---
@@ -535,3 +536,59 @@ system_profiler SPAirPortDataType | awk '/Current Network Information:/{f=1} f&&
 #   /api/misystem/status          → 在线终端列表
 #   /api/xqnetwork/wifi_detail_all → wifimode / ax / channel / channelInfo.bandList / available_channels
 ```
+
+## 12. VCN 硬件解码（H.264 / HEVC）：评估后放弃（2026-12-26）
+
+### 12.1 结论
+
+**未安装。** 触发条件不是「能不能编译」，而是这条路的**前置成本远超收益**：要关系统卷密封、砸掉当前 AMFIPass 方案、整套 GPU 栈替换。
+
+上游 `nullarc` issue #46 的技术方案本身是成立的（QiRanChenk `vcn` 分支 + AgnoyZ 的 `v0.14.0` release 已在 780M + Tahoe 上验证 H.264 / HEVC 8bit、Main10 P010、AV1 8–10bit），但那份 release 把工程假设写死成了另一台机器。
+
+### 12.2 卡点链条（按撞上的顺序）
+
+| # | 现象 | 原因 |
+|---|---|---|
+| 1 | `kmutil create` 报 `Missing Developer Kit ... matching 25G342` | 系统没有匹配构建号的 KDK（macOS 13+ 重建内核集合的硬前提） |
+| 2 | 装好 KDK 后报 `Unable to resolve dependencies: 'AppleCentauriManager' → 'AppleEmbeddedPCIE' not found` | `AppleEmbeddedPCIE.kext` 是 **codeless kext**（只有 Info.plist，无 `Contents/MacOS/` 二进制），`kmutil` 在 x86_64 全量解析时认不出来 |
+| 3 | 想临时移走这两个 kext 绕开 | `/System/Library/Extensions` 是**密封快照**，`mv` 直接失败：`cp: unable to copy extended attributes ... Operation not permitted`。csr-active-config 全关也不够，必须先 `csrutil authenticated-root disable` |
+| 4 | `setup --apply` 两次失败并自动回滚 | 因为第 1 步，`kmutil` 走了 `--allow-missing-kdk` 降级路径，产出的候选 AuxKC 丢了 preserved kext `com.phx.PhxEC`，`validate_candidate_auxkc` 判 dropped → 回滚 |
+
+关键位置：`tools/nullarc_ctl/mutate_ops.py`，`validate_candidate_auxkc`（约 802–822 行）与 `_make_kmutil_create_argv`（约 400–433 行，第 423 行硬编码 `--allow-missing-kdk`）。
+
+### 12.3 为什么最终没做：`setup` 是整套栈替换
+
+`setup --no-auxkc --dry-run` 打出来的 config.plist 差异（只读，未写入）：
+
+| 项目 | 现在 | NullArc v0.14.0 要改成 |
+|---|---|---|
+| `AMFIPass.kext` | Enabled | **Enabled=false** |
+| `csr-active-config` | `0xF7F0000`（全关） | `0x803`（部分开启） |
+| boot-args | 含 `-amfipassbeta` `amfi=0x80` `amfi_get_out_of_my_way=0x1` `phxdebug=1` | 全删，换 `phx780m=1 phx_uma_vram=2` |
+| EFI kext | — | 新增 `SMCPhxSensor.kext` |
+| PhxBringup | build 34（v0.4.0-alpha） | build 36（`2B1E2E5B`） |
+
+这套包面向 **ThinkBook 16 G6+ AHP**（带 `PhxCPPC 1.0.4`、`SSDT-DYTC-50W.aml` 笔记本功耗模式）。搬到 UM790 上，等于把「限频 1100MHz + PhxEC 读温 + AMFIPass 加载三方 kext」这一整套已验证稳定的配置推倒重来，失败形态包括开不了机和进系统无加速两种。
+
+### 12.4 若将来重开，起点在这
+
+1. `sudo csrutil authenticated-root disable` → 重启（关系统卷密封，之后才能改 `/System/Library/Extensions`）
+2. 移走 `AppleEmbeddedPCIE.kext` 与 `AppleCentauriManager.kext`（二者均未加载，`kextstat` 无记录，移除不影响运行）
+3. 验证 `kmutil create -n aux -a x86_64 -p <kext> -A /tmp/t.kc` 能产物
+4. 再跑 `./nullarc-ctl setup --apply --release-dir . --efi /Volumes/EFI`
+5. 决定是否接受 12.3 表中的那一整套改动
+
+### 12.5 顺带留下：KDK 已装好
+
+这次唯一落地的东西。`/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk`（1.1GB dmg，SHA 校验通过后 `installer` 装）。
+
+以后任何「往 AuxKC 加 kext」的动作都不再缺 KDK 这一环——但 12.2 第 2 条的 codeless kext 依赖问题仍然拦在那里。
+
+### 12.6 恢复资产（针对本类故障）
+
+`恢复AuxKC说明.txt` 已放进 ESP 的 `EFI恢复工具/`，含三类故障判断与 Recovery 内操作命令。同时新增：
+
+- `auxkc-backup/AuxiliaryKernelExtensions.kc.good`（1.1MB，SHA256 `0a759b17b12040642241ffc2eca0798cc22a5b319e4ae07d3d636799f821f553`）
+- 本地副本 `/Users/mac/Documents/UM790-EFI恢复/auxkc-20261226-141226/`
+
+**故障分流**：开不了机 → Windows 跑 `restore-full-efi.bat`；能开机但无加速 → AuxKC 坏了，Windows 侧无法修复（APFS），必须进 Recovery 拷回 `.good` 副本。
