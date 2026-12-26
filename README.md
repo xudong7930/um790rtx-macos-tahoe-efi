@@ -3,6 +3,7 @@
 > 备份时间：2026-12-19 21:29（系统当前处于可正常启动状态）
 > 补充：2026-12-26 加入 **780M 限频方案**（解决"风扇常转 / 机器发烫"），见第 10 节与 [`docs/GPU限频与温度监控.md`](docs/GPU限频与温度监控.md)
 > 补充：2026-12-26 完成 **AppleVTD 与 Wi-Fi 6（HE/ax）实验**，并移除 boot-arg `-nohe`，见第 11 节
+> 补充：2026-12-26 完成 **Wi-Fi 提速实测**（5GHz 改信道 36 + 160MHz，867 → 1170 Mbps），见 11.5
 > 硬盘：ZHITAI PC005 256GB = macOS / BIWIN NA80H1M40 1TB = Windows 10
 
 ---
@@ -261,7 +262,7 @@ sudo rm -rf "/Volumes/EFI/\$Recycle.Bin"
 ## 8. 已知遗留问题（不影响开机）
 
 1. **蓝牙控制器不注册**：USB 里能看到 `8087:0032`，`IntelBluetoothFirmware` 也绑上了，但 `IOBluetoothHostController` 从不生成，`bluetoothd` 崩溃后被 corpse 回收 → `system_profiler SPBluetoothDataType` 为空。26 上暂无可靠方案。
-2. **AirDrop 速度**：走 AWDL 点对点，**不依赖路由器**；但连着 Wi-Fi 时 AWDL 被 Infra 抢占（只共享 6 信道），要跑满得先断 Wi-Fi。路由器 5G 用 149 / 80MHz 只是让固件放开这个信道。
+2. **AirDrop 速度**：走 AWDL 点对点，**不依赖路由器**；但连着 Wi-Fi 时 AWDL 被 Infra 抢占（只共享 6 信道），要跑满得先断 Wi-Fi。路由器 5G 现为 36 / 160MHz（2026-12-26 改，见 11.5），只是让固件放开这个信道。
 3. **睡眠完全关闭**：`sleep 0`、`hibernatemode 0`、`displaysleep 0`、`powernap 0` 全为 0。**截至 2026-12-26 从未真实触发过睡眠，属未验证状态**，不是「已知坏」而是「没试过」。想验证：`sudo pmset sleepnow`，能正常唤醒再考虑 `sudo pmset -a sleep 10`。注意 nullarc 上游 PR #71 修的是 `WindowServer MachineState=6` 的 display sleep/wake 死锁，本机版本尚未包含。
 4. **登录密码 / 自动登录不在这份备份里**：密码是系统层的事，重装后要重设；自动登录靠 `/etc/kcpassword` + `com.apple.loginwindow autoLoginUser`，也是系统文件，EFI 里没有。
 
@@ -385,7 +386,7 @@ log show --last 15m --predicate 'eventMessage CONTAINS[c] "vtd"'
 
 > 顺带确认：USB4 控制器 `pci1022,1668` / `1669`（NHI0/NHI1）依然是零驱动绑定，`AppleThunderbolt` 一个节点都不加载。开 VTD 也救不了。
 
-### 11.2 移除 boot-arg `-nohe`：Wi-Fi 6 能力被打开
+### 11.2 移除 boot-arg `-nohe`：以为打开了 Wi-Fi 6（后经 11.5 更正，实际未生效）
 
 这个参数一直被当成「关 hibernation」，实际压的是 **802.11ax（HE）**。
 
@@ -405,7 +406,7 @@ Transmit Rate: 867 Mbps      ← ac 2×2 80MHz MCS9 的理论上限
 MCS Index: 9
 ```
 
-**867 Mbps 已经是满分，说明瓶颈不在 Mac 侧，在路由器**——当前 AP 是 Wi-Fi 5 的。
+> **2026-12-26 下午更正**：上面「瓶颈在路由器、当前 AP 是 Wi-Fi 5」的判断是错的。路由器实际是 **Xiaomi 路由器 BE5000（Wi-Fi 7 / 11ax）**，Mac 也确实连在它上面；`wifimode=11ax`、`ax=1` 在路由器接口里查得到。ax 拿不到的真正原因是**驱动只声明到 ac**，与路由器无关。正确做法与实测见 11.5。
 
 | 模式 | 带宽 | 理论速率 |
 |---|---|---|
@@ -414,6 +415,8 @@ MCS Index: 9
 | ax 2×2 | 160MHz | 2402 Mbps |
 
 要吃 ax 收益必须换 Wi-Fi 6 路由器。**注意带宽比协议版本更值钱**：连一个 `ax 20MHz` 的 AP 只有 143 Mbps，比现在 867 还慢。
+
+> 更正：路由器早就是 Wi-Fi 7 了，换路由器这条路不存在；能动的只有带宽。ac 160MHz 2×2 = 1733 Mbps，比 ac 80MHz 的 867 翻倍——这条不用 ax 也能吃，见 11.5。
 
 > `Supported PHY Modes: 802.11 a/b/g/n/ac` 这行不跟着变，是 ForbiddenItlwm 0.7.0 的静态声明没更新，属显示问题，以各网络的 `PHY Mode` 为准。
 
@@ -440,3 +443,95 @@ MCS Index: 9
 | `config.plist.orig-vtd-20261226-130818` | 原始备份（**含三码，勿外传**） |
 
 设计要点：**不依赖盘号**（正是为了应对 11.3），识别靠 GUID 类型 + 内容特征。
+
+### 11.5 Wi-Fi 提速实测：5GHz 换到信道 36 + 160MHz（2026-12-26）
+
+**一句话结论**：这台机器在 macOS 下 Wi-Fi 的天花板是 **802.11ac 160MHz**——实测 1170 Mbps，理论上限 1733 Mbps（MCS9）。**ax 拿不到，是驱动不支持，不是路由器不行。**
+
+#### 连接对象先确认
+
+| 项 | 值 |
+|---|---|
+| 路由器 | Xiaomi 路由器 BE5000（Wi-Fi 7），MiWiFi 1.0.87 |
+| 路由器 MAC / SN | `04:67:61:83:07:54` / `55617/A4QQ23595` |
+| 工作模式 | 有线中继（AP），管理地址 `http://192.168.1.9/` |
+| SSID | 5G `PDCN_5G`、2.4G `PDCN` |
+| Mac 网卡 MAC | `BA:F9:31:3D:3D:B4`（`en2`） |
+
+确认方式：路由器 `/api/misystem/status` 的在线终端列表里能直接看到上面这个 Mac MAC。
+
+**两个容易误判的信号，都不能当证据**：
+
+- 管理页「终端设备 0 台」是**快照，会过期**，刷新后才有；
+- `IO80211BSSID` 读到 `<000000000000>`（全 0）是第三方驱动**不上报 BSSID** 的正常行为。
+
+依据这两条反推「没连上」，会得到完全错误的结论（本次就踩过）。
+
+#### 为什么 160MHz 必须换信道
+
+| 5GHz 信道 | 可用带宽 |
+|---|---|
+| 36 / 40 / 44 / 48 / 52 / 56 / 60 / 64 | 20 / 40 / 80 / **160** MHz |
+| 149 / 153 / 157 / 161 | 20 / 40 / 80 MHz |
+
+国内 5GHz 只有 36–64 这连续 8 个 20MHz 子信道能拼出 160MHz；149–165 只有 5 个信道，**物理上凑不出 160**。
+
+路由器 UI 的「频段带宽」下拉是**随信道联动**的：停在 149 时根本看不到 160 选项。所以顺序必须是**先改信道，再选带宽**。
+
+操作路径：`Wi-Fi设置 → 5GHz → 无线信道 36 → 频段带宽 160/80/40/20MHz → 保存 → 确认重启 Wi-Fi`。
+
+> 选 36 而不是 52–64：36–48 属 UNII-1，不涉及 DFS 雷达检测，起得快；160MHz 仍会覆盖到 52–64 的 DFS 段，若环境里有雷达信号可能被要求切换，属固有限制。
+
+#### 实测对比
+
+| 项 | 改前 | 改后 |
+|---|---|---|
+| 信道 | 149（与光猫同频） | **36** |
+| 带宽 | 80MHz | **160MHz** |
+| PHY Mode | 802.11ac | 802.11ac（不变） |
+| 速率 | 867 Mbps | **1170 Mbps（+35%）** |
+| MCS | 9 | 6 |
+
+改完 Wi-Fi 会重启，Mac 可能先掉到 2.4GHz（`802.11n` / ch9 / 65Mbps）。用下面这条切回 5G：
+
+```bash
+networksetup -setairportnetwork en2 PDCN_5G <密码>
+```
+
+切回后立刻就是 `Channel: 36 (5GHz, 160MHz)`、`Transmit Rate: 1170`，连采三次稳定。
+
+#### 为什么还是 ac
+
+```bash
+system_profiler SPAirPortDataType | grep -A3 "Card Type"
+#   Card Type: Wi-Fi (0x8086, 0x1674)        ← Intel AX210
+#   Firmware Version: itlwm: 2.4.1_forbidden fw: 68.01d30b0c.0
+#   Supported PHY Modes: 802.11 a/b/g/n/ac   ← 驱动只声明到 ac，没有 ax
+```
+
+路由器侧 `wifimode=11ax`、`ax=1`，扫描到的 beacon 也报 `802.11a/n/ac/ax`，但**驱动不声明 HE，协商阶段就不会用 ax**。
+
+⚠️ **扫描列表里出现 ax ≠ 本机能用 ax**。11.2 里「ax 条目从 1 个变 4 个」观察到的正是**邻居 AP 的 beacon 声明**，不是本机驱动能力——这是当时最关键的误读。
+
+macOS 上目前没有 AX210 的 HE 驱动（itlwm / AirportItlwm 都没有实现 AX210 的 11ax）。这条与 VCN 硬解、USB4 隧道同属**缺驱动，无解**，不要在参数层面继续折腾。
+
+#### 还能不能再往上
+
+ac 160MHz 2×2 理论上限 **1733 Mbps（MCS9）**。现在 MCS 6，说明信噪比只够 MCS6（160MHz 带宽越宽，噪声累积越多，对 SNR 要求比 80MHz 更高）。
+
+可试：把机器搬到离路由器更近、无遮挡的位置重连，再看 MCS 是否升到 8–9。
+
+#### 顺带建议
+
+光猫 `192.168.1.1` 自己也开着 5GHz（原在 ch149）。改成 ch36 后不再撞频，但仍会抢空口、让设备连错 AP，建议进光猫后台把无线关掉。
+
+#### 排查用命令
+
+```bash
+# 当前链路（PHY / 信道 / 带宽 / 速率）
+system_profiler SPAirPortDataType | awk '/Current Network Information:/{f=1} f&&/Other Local/{exit} f'
+
+# 路由器侧（同源，需先在浏览器登录拿 stok）
+#   /api/misystem/status          → 在线终端列表
+#   /api/xqnetwork/wifi_detail_all → wifimode / ax / channel / channelInfo.bandList / available_channels
+```
