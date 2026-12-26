@@ -1,6 +1,7 @@
 # 铭凡 UM790 Pro 黑苹果 —— EFI 备份与重装指南
 
 > 备份时间：2026-12-19 21:29（系统当前处于可正常启动状态）
+> 补充：2026-12-26 加入 **780M 限频方案**（解决"风扇常转 / 机器发烫"），见第 10 节与 [`docs/GPU限频与温度监控.md`](docs/GPU限频与温度监控.md)
 > 硬盘：ZHITAI PC005 256GB = macOS / BIWIN NA80H1M40 1TB = Windows 10
 
 ---
@@ -278,3 +279,74 @@ plutil -lint config.plist     # 改完必须校验
 ```bash
 cp config.plist config.plist.bak.$(date +%Y%m%d-%H%M%S)
 ```
+
+---
+
+## 10. GPU 功耗与温度（780M 限频，解决风扇常转）
+
+### 10.1 问题与结论
+
+改之前：开机就 62–65 °C，风扇常转，怎么压 CPU 峰值、降分辨率都没用。
+
+**根因：780M 在 macOS 下空闲也跑满 2800 MHz（最大 boost）。** nullarc 的驱动没做 SMU 侧的 DPM 调频，SMU 保持固件默认（soft max = hard max = 2800）。
+
+**解决：发一条 SMU 消息 `SetSoftMaxGfxClk (0x1B)` 把上限压到 1100 MHz。**
+
+| 指标 | 修改前 | 修改后 |
+|---|---|---|
+| GFX 频率 | 2800 MHz | 1100 MHz |
+| CPU 温度（空闲） | 62–65 °C | **42 °C** |
+| 体感 | 风扇常转 | 桌面/窗口流畅，风扇基本无声 |
+
+> 完整原理、踩坑记录、SMU 消息表、排障表：[`docs/GPU限频与温度监控.md`](docs/GPU限频与温度监控.md)
+
+### 10.2 仓库里新增了什么
+
+| 路径 | 内容 |
+|---|---|
+| `docs/GPU限频与温度监控.md` | 完整技术文档（根因、三个误判、消息表、实测数据、风险） |
+| `scripts/gpu/92-SMU只读诊断.command` | 只读诊断：读 GFX/FCLK 频率、SMU 版本 |
+| `scripts/gpu/93-允许GFXOFF并测温.command` | 试 `AllowGfxOff`（实测无效，留作记录） |
+| `scripts/gpu/94-GPU安静1100.command` | **限频 1100 MHz（日常用）** |
+| `scripts/gpu/95-GPU恢复全速.command` | 恢复 2800 MHz（游戏/剪视频时临时用） |
+| `scripts/gpu/phxboot-quiet-gpu.patch` | 给 `phxboot.sh` 打的自动限频补丁 |
+| `scripts/phxec/` | 读 CPU 温度的自研只读 kext 源码（`PhxEC.cpp` / `Info.plist` / `build.sh`） |
+
+### 10.3 三步上手
+
+```bash
+# 1) 确认 SMU 通、当前是满频（双击 92，看 [2] 是否 0xAF0=2800）
+#    前提：nullarc 的 PhxBringup 已加载
+
+# 2) 限频（双击 94，或手动）
+sudo /Users/Shared/gpu/phxctl/phxctl smu 0x1B 0x44C      # 0x44C = 1100 MHz
+# 20–30 秒后 ioreg -rc PhxEC -d1 里的 phx-cpu-temp 应落到 42 左右
+
+# 3) 开机自动生效（打补丁，只做一次）
+sudo cp /Users/Shared/gpu/phxboot.sh /Users/Shared/gpu/phxboot.sh.bak.$(date +%Y%m%d-%H%M%S)
+sudo patch -p0 /Users/Shared/gpu/phxboot.sh < scripts/gpu/phxboot-quiet-gpu.patch
+bash -n /Users/Shared/gpu/phxboot.sh
+```
+
+重启后确认：`grep "soft-max" /var/log/phxboot.log` 应出现 `GFX soft-max set to 1100 MHz`。
+
+### 10.4 三条必须知道的
+
+1. **`kr 0xe00002c1` 不是"SMU 死了"，是"没权限"** —— 必须 `sudo`。这个误判曾导致误以为要自己移植 SMU 驱动。
+2. **`AllowGfxOff` 无效** —— 消息返回 OK 但频率不动，真正掉电在 RLC/IMU 固件里，外部触发不了。别再试。
+3. **视频播放仍会发热** —— VCN 硬解未初始化（nullarc B-10），全靠 CPU 软解；风扇转速这台机器也不向 OS 暴露，Windows 侧同样读不到。
+
+### 10.5 温度读数（PhxEC kext）
+
+`phx-cpu-temp` = EC `0x09`，是 macOS 下真实 CPU 温度：
+
+| 状态 | 值 |
+|---|---|
+| 空闲（限频后） | 42 °C |
+| 空闲（限频前） | 62–65 °C |
+| 16 线程满载 | 78 °C |
+| GPU 关闭（软合成） | 46 °C |
+
+EC `0x08` 是 Windows 侧专用槽，**macOS 下恒 0**，别读它。
+
+风扇曲线（EC `0x13–0x27`，静态）：温度 `16/18/21/28/32/33/51 °C` ↔ 占空比 `45/54/66/76/88/93/100%`。**51 °C 即满转**，这就是改之前风扇必转的原因。

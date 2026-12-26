@@ -1,0 +1,14 @@
+--- /Users/Shared/gpu/phxboot.sh.bak.quiet-20261226-115817	2026-12-09 12:25:30
++++ /Users/Shared/gpu/phxboot.sh	2026-12-26 11:58:17
+@@ -89,6 +89,11 @@
+     all_apps " (WindowServer stays on the firmware framebuffer)" ""
+ fi
+ [ -e $G/phxboot-m2 ] && nvram phxfb-boot=1 && { nv_commit; echo "PhxAMDFB armed for the next boot"; }
++# 780M 空闲时跑满 2800MHz，把 CPU 顶到 62-65 度、风扇常转；限到 1100MHz 后实测 42 度（2026-12-26）
++if ioreg -l 2>/dev/null | grep -q '"phx-build"'; then
++    $G/phxctl/phxctl smu 0x1B 0x44C >/dev/null 2>&1
++    echo "GFX soft-max set to 1100 MHz"
++fi
+ rm -f "$MARK"; sync
+ echo "done $(date '+%T')"
+ 
