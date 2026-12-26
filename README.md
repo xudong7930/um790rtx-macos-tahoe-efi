@@ -5,6 +5,8 @@
 > 补充：2026-12-26 完成 **AppleVTD 与 Wi-Fi 6（HE/ax）实验**，并移除 boot-arg `-nohe`，见第 11 节
 > 补充：2026-12-26 完成 **Wi-Fi 提速实测**（5GHz 改信道 36 + 160MHz，867 → 1170 Mbps），见 11.5
 > 补充：2026-12-26 评估 **VCN 硬件解码**，因需关系统卷密封 + 整套 GPU 栈替换，**决定不做**，结论与卡点见第 12 节
+> 补充：2026-12-26 移植上游 **PR #74（NVMTLDriver 用户态）+ PR #76（PhxBringup 页表/预算）**，均已安装生效，全程不碰 AuxKC，见第 13 节
+> 补充：2026-12-26 定位「开机卡一分钟」真因是 **RTC 读错 + NTP 时钟回跳 5h19m**（与驱动无关），修法见 13.4
 > 硬盘：ZHITAI PC005 256GB = macOS / BIWIN NA80H1M40 1TB = Windows 10
 
 ---
@@ -592,3 +594,132 @@ system_profiler SPAirPortDataType | awk '/Current Network Information:/{f=1} f&&
 - 本地副本 `/Users/mac/Documents/UM790-EFI恢复/auxkc-20261226-141226/`
 
 **故障分流**：开不了机 → Windows 跑 `restore-full-efi.bat`；能开机但无加速 → AuxKC 坏了，Windows 侧无法修复（APFS），必须进 Recovery 拷回 `.good` 副本。
+
+---
+
+## 13. GPU 栈增强：PR #74 + PR #76（2026-12-26，已生效）
+
+### 13.1 结论
+
+VCN 路线关死后（第 12 节），改做上游 nullarc 的两个「不碰 AuxKC」的补丁，**两个都已安装并重启验证**：
+
+| PR | 改的文件 | 产物形态 | 是否需要 AuxKC | 状态 |
+|---|---|---|---|---|
+| #74 | `src/nmplugin/{NVMTLObjects.m, nvmtl_vk.c, nvmtl_vk.h}` | 用户态 `/Library/GPUBundles/NVMTLDriver.bundle` 二进制 | 否 | ✅ 已装，日志确认生效 |
+| #76 | `src/phxbringup/PhxBringup.cpp` | OpenCore 注入的 `PhxBringup.kext` | 否 | ✅ 已装，自报预算翻倍 |
+
+采用 **v0.4.0-alpha 基线 + 手工移植**（两个 PR 的 base 都是 main，在 v0.4.0 上 `git apply --check` 直接冲突，改动只搬 PR 里的那几处，不引入 main 上其它未验证代码）。基线 `PHX_KEXT_BUILD = 34`，与机器上原来跑的 `phx-build = 34` 一致。
+
+### 13.2 PR #74：集显 VRAM headroom 归零 + 关 res2 抖动
+
+**改了什么**（6 处）
+
+1. `nvmtl_vk.c`：新增 `nvmtl_vk_is_integrated()`，`nvmtl_vk_headroom()` 对集显返回 0（小显存卡按 card/8 或 card/4）
+2. `nvmtl_vk.c` initialize 里记录 `g_integrated = (deviceType == INTEGRATED_GPU)`
+3. `nvmtl_vk_vram_wall0()` 对集显短路返回 0
+4. `nvmtl_vk_alloc_image_mem()` 在 res2_evict 前加 `OUT_OF_DEVICE_MEMORY` 时的 reclaim 重试
+5. `nvmtl_vk.h` 导出 `nvmtl_vk_is_integrated`
+6. `NVMTLObjects.m` 的 `nvmtl_res2_on()`：无环境变量时集显默认 **OFF**
+
+**编译**
+
+```bash
+# Vulkan-Headers 是编译依赖
+git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git
+cd src/nmplugin && ./build.sh        # 产物 NVMTLDriver.new（x86_64）
+```
+
+**安装**
+
+```bash
+# 1) 同目录内联备份
+sudo cp .../Contents/MacOS/NVMTLDriver .../Contents/MacOS/NVMTLDriver.pre-pr74
+# 2) 覆盖 + adhoc 重签
+sudo cp NVMTLDriver.new .../Contents/MacOS/NVMTLDriver
+sudo codesign --force --deep --sign - /Library/GPUBundles/NVMTLDriver.bundle
+sudo codesign --verify --deep --strict /Library/GPUBundles/NVMTLDriver.bundle
+```
+
+`/Library/GPUBundles` 走 firmlink 到 Data 卷，**不受系统卷密封限制**，root 可写（bundle 虽带 `restricted` 标志，实测不影响）。
+
+**验证**：重启后各进程日志应打印
+
+```
+NVMTL: residency (res2): LRU page-off/page-on OFF (NVMTL_NO_RES2=unset, integrated UMA default OFF)
+```
+
+**实测收益**：查本机日志，res2 换页 / VRAM 拒收 / 纹理清除记录**全为 0** —— 当前使用场景没真踩到 #74 要治的坑，主观上基本无感。属于「防患」而非「治病」。
+
+**回滚**：把 `.pre-pr74` 拷回 `NVMTLDriver` 再 `codesign --force --deep --sign -` 后重启。
+
+### 13.3 PR #76：页表 8 倍扩容 + hi/GTT 预算翻倍
+
+**改了什么**
+
+- `kHiTotal` 1536 → **3072 MiB**，`kGttCap` 512 → **1024 MiB**
+- `kPtChunks` 64 → **512**；`VmCtx::chunk[]` / `chunkPhys[]` 由内嵌数组改为 `IOMallocZero` 动态指针（避免每 context 常驻 64KB）
+- 新增 `lastChunk` 缓存、`stop()` 里 `IOFree`、`ptTable()` / `ptTablePhys()` / `vmidFree()` 的 NULL 保护
+
+**收益**：单客户端 GPU VA 上限从 2 GiB 提到 **16 GiB**（512 chunks × 16 表/chunk × 2 MiB）。作者复现场景：2880×1800 HiDPI 下切 4K HDR Aerial 壁纸，2 分钟烧完 1024 张页表 → `mPte()` 返回 NULL → `kMap` 报 `kIOReturnNoMemory` → 分配全线失败。**故障形态是「某 App 突然渲染失败，重启就好」**。
+
+**编译（关键坑）**
+
+- ⚠️ `tools/build_kext.py` 编的是另一个 kext（`RDNA3Driver`，class `RDNA3Driver`），**不是 PhxBringup**，别用它
+- 用 `src/phxbringup/build.sh <MacKernelSDK>`，需要 `reference/MacKernelSDK/{Headers,Library/x86_64}`
+- MacKernelSDK 从 `https://codeload.github.com/acidanthera/MacKernelSDK/tar.gz/refs/heads/master` 取，仓库里带 `Headers` 和 `Library`
+- 编完核对身份：`org.drip.PhxBringup` + `IOAccelPhxNativeClient` + 68 个 `PhxBringup` 类符号（与旧二进制逐项对齐）
+
+**安装**：只替换 `EFI/OC/Kexts/PhxBringup.kext/Contents/MacOS/PhxBringup`，Info.plist 一字未动（新旧 diff 完全一致）。ESP 挂载需要提权：
+
+```bash
+osascript -e 'do shell script "diskutil mount disk0s1" with administrator privileges'
+# 直接 diskutil mount 不加提权会报 "failed to mount"
+```
+
+**验证（决定性证据）**：写个 Vulkan 探针 `vkEnumeratePhysicalDevices` 直接问驱动，它会自报：
+
+```
+radv-darwin: native kext: ABI 1.12, build 34, VMID 8, max 64 IBs/submit,
+GB_ADDR_CONFIG 0x00000242, VRAM 256 MiB visible + 3072 MiB hi, GTT cap 1024 MiB
+```
+
+装之前是 `1536 MiB hi, GTT cap 512 MiB`。旁证：`ioreg -rc IOAccelerator` 的 `gartSizeBytes = 17179869184`（16 GiB，旧配置 2 GiB）。
+
+**回滚**：把 `EFI/OC/Kexts/PhxBringup.kext` 目录整个换回备份即可（不涉及 AuxKC，最坏情况只是没有 GPU 加速，不会变砖）。
+
+### 13.4 开机卡一分钟的真因：RTC 读错 + NTP 时钟回跳
+
+装完 #74 后用户反馈「刚开机桌面卡一下，过一会好了」。排查结论：**与驱动无关**。
+
+- 证据一：用 `--start 14:22 --end 14:25` 查日志，却返回 **19:42:12** 的内核启动记录（`pmap_startup()`、`vm_page_bootstrap`）
+- 证据二：内核在「19:42」完成启动，`kern.boottime` 却是 14:22:39 —— **时钟被 NTP 拉回来跳了 5h19m**
+- 证据三：内存完全干净（压缩器 0 页、Pageouts 0），无 panic、无 hang 报告、`recoveryCount = 0` —— 排除了「headroom=0 抢内存」
+
+**机制**：时钟往回跳 → launchd 绝对时间定时器、CVDisplayLink 基准、TLS 会话有效期同时失效重排 → 各服务抢 TMReset → 桌面顿挫一分钟。
+
+**多半是双系统 RTC 冲突**（Windows 把 RTC 当本地时间写，macOS 当 UTC 读）。在 Windows 管理员 CMD 里：
+
+```bat
+reg add "HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" /v RealTimeIsUniversal /t REG_DWORD /d 1 /f
+w32tm /resync
+```
+
+之后重启回 macOS 立刻 `date` 核对；若仍错则是 RTC 电池/BIOS 层面。当前实测 `sntp time.apple.com` 偏差 +0.077s，联网后自愈，只是开机头一分钟受影响。
+
+### 13.5 附：豆包 macOS 版花屏与 `vkCreateImage -> -1000158000`
+
+现象：打开豆包后偶发花屏，四个 Doubao Browser 进程合计吃约 60% CPU（疑似 GPU 路径反复失败后退回软件绘制）。
+
+**与 #74 无关**：该错误码在装 #74 **之前**（11:52 那次启动，原版驱动）就大量出现，日志里有 `[logged 32768 times now]` 节流标记；豆包在 13:26、14:03 也各留了一份 crash 报告，都在 14:22 装 #74 之前。
+
+属豆包 Electron 在 780M + NVMTL 上的兼容问题，建议先关豆包的硬件加速开关观察。
+
+### 13.6 本节新增的恢复资产
+
+| 资产 | 位置 | SHA256 |
+|---|---|---|
+| 原版 NVMTLDriver 二进制 | 同目录 `NVMTLDriver.pre-pr74`；ESP `EFI恢复工具/gpudriver-backup/NVMTLDriver.orig` | `805cc00b…f8fe966` |
+| 原版 PhxBringup.kext | `/Users/mac/Documents/UM790-EFI恢复/phxbringup-backup-20261226-144324/`；ESP `EFI恢复工具/phxbringup-backup/PhxBringup.kext` | `bb1389d7…4de820` |
+| 新 PhxBringup 二进制 | `nullarc-build/nullarc/src/phxbringup/build/PhxBringup.kext` | `221a317a…d797d9` |
+| 新 NVMTLDriver 二进制 | `/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver` | `e3d3c623…7b4867d` |
+| 源码树（v0.4.0-alpha + 手工改动） | `/Users/mac/Documents/um790-黑苹果/nullarc-build/{nullarc,Vulkan-Headers,MacKernelSDK-master}` | — |
