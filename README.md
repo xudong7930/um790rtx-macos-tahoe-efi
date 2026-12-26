@@ -10,15 +10,21 @@
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| `OC-EFI-macOS26.7.3-20261219.zip` | 43M | **引导用的完整 EFI**（OC + 全部 kext + ACPI + 驱动），解压后直接是 `EFI/` 目录 |
+| `OC-EFI-macOS26.7.3-20261226.zip` | 43M | **引导用的完整 EFI**（OC + 27 kext + ACPI + 驱动），解压后直接是 `EFI/` 目录 |
 | `OC配置详单.txt` | 6 KB | config.plist 全部关键值的人肉可读版本（kext 顺序/开关/版本、quirks、SMBIOS、boot-args） |
-
 | `SHA256.txt` | — | zip 校验值 |
+| `docs/` `scripts/` | — | 780M 限频与温度监控（详见第 10 节） |
 
 zip 的 SHA256：
 ```
-e379186128f79d8a6959157663e0644e58fa9cd42e89849bc23acdb99348cf7c
+b65390b23c879fc20ef845017c09946e20c8be34ba4c78a1706a26b729eb80a5
 ```
+
+> **2026-12-26 版本变化**（相对 2026-12-19）：
+> - 新增 `PhxEC.kext`（只读 CPU 温度，`com.phx.PhxEC`，Kernel→Add 第 24 条 ON）
+> - `PhxBringup.kext` 保持 `Enabled=true`（曾经因 GPU bring-up 崩溃临时关闭过，已恢复）
+> - `phxboot.sh` 已打限频补丁（见 `scripts/gpu/phxboot-quiet-gpu.patch`）
+> - 已剔除全部 `config.plist.bak.*`（含原机三码）、`EFI/Microsoft`（25 MB Windows 引导残留）、`.DS_Store` 等
 
 ---
 
