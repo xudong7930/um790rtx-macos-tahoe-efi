@@ -1185,3 +1185,98 @@ info->flags = kIODetailedTimingValid;
 ### 19.8 如果目标是 4K120（雷鸟鹏7 面板支持）
 
 不是这一层能碰的：`PhxFB` 是 passthrough，完全不写 OTG/DCN 模式设置。要 4K120 得自己实现 DCN 3.1.4 的模式设置 + HDMI 2.1 FRL 链路训练，工程量是几千行量级，和现在这套架构不是一个层次。
+
+## 20. DP/HDMI 音频：Apple 的 HDA 控制器已经 attach，VoodooHDA 抢不到设备（2026-12-27 02:00 – 10:50）
+
+### 20.1 结论先行
+
+1. **软件栈本来就是通的**：`HDAU@0,1`（`pci1002,1640`）挂着苹果自带的 `IOAudioHDAController`，并建出 `IOAudioHDAEngine`（描述 `HDMI`，2 声道 48 kHz，`IOAudioHDAEngine:hdmi-1640-0,1-0`）；CoreAudio 里那个 "HDMI" 设备在播放时 `IOAudioEngineState=1`。
+2. **VoodooHDA 这条路在本机无效**：kext 能加载，但拿不到设备——`1002:1640` 已被苹果的 `IOAudioHDAController` 先认领，IOKit 一个设备只给一个驱动。
+3. **"被当成内置屏"不是瓶颈**：系统既然已经为这个口建出了音频引擎，说明内置/外接分类没有挡住音频路径。缺的是"端点里没内容（ELD 空）+ 显示侧 AFMT 没被真正编程"。
+
+### 20.2 本轮之前已经排除的（复用，别重做）
+
+| 项 | 状态 |
+| --- | --- |
+| `HDEF@0,6` `layout-id 07` + `AppleALC 1.9.9` | 在位，内置声卡正常 |
+| `hda-gfx=onboard-1` 两侧配对 | `HDAU` 与核显都有该属性，`ioreg` 可见 |
+| 默认输出设备被错挂到 `Headphones` | 已用 `/tmp/setaudio.swift` 切到 HDMI（设备 id 80） |
+| DIG/AFMT/DTO 寄存器只读探针 | DIG3 是唯一 enabled 链路；DTO0/DTO1 PHASE 全 0 = 音频包闸门关闭 |
+| `=4` 级写入（DTO + AFMT3 + SAMPLE_SEND，不碰 Azalia） | 全部落盘有回读，闸门已打开，**仍然无声** |
+| `=3` / `=1`（Azalia 端点扫描 / `AUDIO_ENABLED`） | **从未真正执行过**（当时用了 `timeout`，macOS 无此命令，整条没跑）；历史上一次端点全扫卡死过整机 |
+
+### 20.3 VoodooHDA 3.6.8 实验（做了，失败，已回滚）
+
+参考 `luuumi-dev/nullarc` [#27](https://github.com/luuumi-dev/nullarc/issues/27) 里 QiRanChenk 的报告：他把核显 HD-audio 功能 `1002:1640` 交给 VoodooHDA 3.6.8 驱动，`Info.plist` 只匹配 `IOPCIMatch = 0x16401002`，并说 "AppleGFXHDA would not attach"。
+
+做法：
+
+```bash
+# 1. 取 VoodooHDA 368，删掉 IONameMatch=HDAS 的 personality，只留 IOPCIMatch
+/usr/libexec/PlistBuddy -c "Delete :IOKitPersonalities:VoodooHDA" Info.plist
+/usr/libexec/PlistBuddy -c "Set :IOKitPersonalities:VoodooHDA-HDMI:IOPCIMatch 0x16401002" Info.plist
+# 2. 放 /Library/Extensions/VoodooHDA.kext，chown root:wheel + ad-hoc codesign
+# 3. 重建 AuxKC（5 个成员），并同步 StashedExtensions 与 kcgen 的 cdHash
+sudo kmutil create -n aux -a x86_64 -B <Preboot>/boot/System/Library/KernelCollections/BootKernelExtensions.kc -z -x \
+  -p /Library/Extensions/PhxAccel.kext -p /Library/Extensions/VoodooHDA.kext \
+  -p /Library/Extensions/HighPointRR.kext -p /Library/Extensions/HighPointIOP.kext \
+  -p /Library/Apple/System/Library/Extensions/AppleMobileDevice.kext \
+  -A /Library/KernelCollections/AuxiliaryKernelExtensions.kc
+```
+
+结果（2026-12-27 10:43 开机）：
+
+| 检查 | 结果 |
+| --- | --- |
+| AuxKC 成员 | `kmutil inspect` 里确实有 `org.voodoo.driver.VoodooHDA 3.6.8` |
+| 开机自动加载 | **没有**（`kextstat` 无 voodoo） |
+| 手动 `kmutil load -p` | 成功，`kextstat` 出现 `org.voodoo.driver.VoodooHDA (3.6.8) E25BA5AD…` |
+| 是否拿到 `1002:1640` | **没有**：`ioreg -rn HDAU` 底下仍是 `IOAudioHDAController → IOAudioHDAEngine` |
+| 有没有 `VoodooHDADevice` 实例 | 没有 |
+| 音频设备列表 | 与装之前完全一样 |
+
+原因：`1002:1640` 早已被苹果的 `IOAudioHDAController`（`IOAudioFamily` 里的通用 HDA 控制器）接管，IOKit 不会让第二个驱动抢同一设备。手动加载只能在"设备已归属"之后发生，所以只能空转。
+
+**要让 VoodooHDA 上位，必须先把苹果的 HDA 控制器从 `HDAU` 上摘掉**（改匹配/打内核补丁/属性注入），属于另一类高风险改动，收益不确定，不做。
+
+### 20.4 为什么 QiRanChenk 的报告在本机不成立
+
+他写的是 "AppleGFXHDA would not attach" —— 本机 `HDAU` 上 attach 的不是 `AppleGFXHDA`，而是 `IOAudioHDAController`，而且引擎已经建好。两台机器（本机 `8845HS`/`26.7.3`，他那台 `8745HS`/`26.7.2`，GPU 都是 `1002:1900`、DCN 3.1.4）在这点上表现不同，很可能是他换掉了 DMUB 固件、由自己的 daemon 点第二头之后整条栈的时序差异导致。
+
+**教训**：他那个仓库里音频段他自己没写"实测"两个字（其它功能他都写"实测/没有实测过"），只有单人单机自证；照抄前要先做这种"设备归属"级别的低成本确认。
+
+### 20.5 唯一还剩的路（不建议现在做）
+
+补 `hdmimode.py` 里的 `audio_endpoint()`：按 EDID 的 CTA 块写 HDMI 口的音频端点（音箱分配、LPCM 通道/采样率/位深、显示器名字），走 `AZF0ENDPOINT1` 的 index/data 对 `0x384c`/`0x384d`，最后 `verb 0x54` 开 hot-plug 端点。
+
+风险点就在 `0x384c/0x384d` 的间接访问——**正是上次把整机搞进重启循环的区域**（一次端点全扫卡死）。要做也必须单条写入 + 逐条回读，绝不全扫。
+
+替代方案：USB 声卡或蓝牙音响，走系统原生路径，零风险。
+
+### 20.6 本轮资产与回滚
+
+| 项 | 位置 / 值 |
+| --- | --- |
+| VoodooHDA（已改匹配，未安装） | `/Users/Shared/gpu/kexts/VoodooHDA-hdmi.kext`（CDHash `7583dac465447ce48e13acd42d70c765c2498826`） |
+| AuxKC 备份（装 VoodooHDA 之前） | `/Users/Shared/gpu/backup/aux.kc.before-vhda-1041.kc`（1179648 字节） |
+| 当前 AuxKC | 已还原为上面那份；kcgen 里 VoodooHDA 条目已删；`/Library/Extensions` 无 VoodooHDA |
+| PhxAccel | `7887ff729ae3c79359c1fe3c22606d06`（音频前那版），CDHash `409ab9e6…`，与 AuxKC 配套 |
+| 音频日志守护（已停用） | plist 移到 `/Users/Shared/gpu/local.phxaudio.plist.disabled` |
+
+### 20.7 崩溃与恢复记录（重要）
+
+- 02:10 与 10:37 两次都是「`PhxAMDFB` 接管面板后几十秒硬死」，没有 panic，只有 `shutdown_stall`。下次开机脚本看到 `phxboot.pending` 还在，会自动写 `phxboot-off`、撤掉武装、退回固件帧缓冲——**代价是毛玻璃/透明效果全没**（没有 Metal，不是系统设置问题），必须手动清 kill switch 才能恢复加速。
+- 恢复加速三步（macOS 侧即可，不用去 Windows）：
+
+```bash
+sudo rm -f /Users/Shared/gpu/phxboot-off
+sudo touch /Users/Shared/gpu/phxboot-m2
+sudo nvram phxfb-boot=1
+# 重启
+```
+
+- 从 Windows 侧救急（连桌面都进不去时）：挂 `S:`（macOS 的 ESP），给 `boot-args` 前面加 `-phxfboff`，`plutil -lint` 后卸载，重启即回固件帧缓冲。
+
+### 20.8 换了 kext 二进制必须同时更新三处（本次踩到第二次）
+
+`/Library/Extensions` 里的二进制不会自动进内核。系统用 `/var/db/KernelExtensionManagement/AuxKC/CurrentAuxKC/` 下的**暂存副本 + `com.apple.kcgen.instructions.plist` 里的 cdHash** 生成 AuxKC，换二进制必须三处一致：暂存副本、cdHash、以及 `/Library/KernelCollections/AuxiliaryKernelExtensions.kc` 本身（用 `kmutil create -n aux …` 重建，不能用 `--update-all`，SSV 只读）。运行时 `kmutil load` 对非 AuxKC 成员一律 `not approved to load`。
