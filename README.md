@@ -1280,3 +1280,72 @@ sudo nvram phxfb-boot=1
 ### 20.8 换了 kext 二进制必须同时更新三处（本次踩到第二次）
 
 `/Library/Extensions` 里的二进制不会自动进内核。系统用 `/var/db/KernelExtensionManagement/AuxKC/CurrentAuxKC/` 下的**暂存副本 + `com.apple.kcgen.instructions.plist` 里的 cdHash** 生成 AuxKC，换二进制必须三处一致：暂存副本、cdHash、以及 `/Library/KernelCollections/AuxiliaryKernelExtensions.kc` 本身（用 `kmutil create -n aux …` 重建，不能用 `--update-all`，SSV 只读）。运行时 `kmutil load` 对非 AuxKC 成员一律 `not approved to load`。
+
+## 21. 分辨率档位：8 秒自动回退（2026-12-27 10:50 – 11:15）
+
+### 21.1 事故本身
+
+上一版给 `PhxAMDFB` 放开了 5 档模式（3840x2160 / 3200x1800 / 2560x1440 / 1920x1080 / 1600x900，`nominal` 用 `fWidth/fHeight × num/den` 算）。用户点了 2560x1440 后**黑屏只剩鼠标**，并且 WindowServer 把这个模式写进 `~/Library/Preferences/ByHost/com.apple.windowserver.<UUID>.plist`（`Mode.IODisplayModeID = 3`），于是每次开机重现。
+
+救急（在 Windows 侧）：给 `S:\EFI\OC\config.plist` 的 boot-args 前加 `-phxfboff`，重启即回固件帧缓冲。同时 `nvram -d boot-args` 清掉 NVRAM 里的旧串，避免 OC 的 `Add` 被残留值盖住。
+
+**根因**：这个帧缓冲是 passthrough，从不重设 OTG。`nominal ≠ pixel` 的档位能选中，但管道仍按 4K 扫描，合成器换成 2560x1440 的 surface 后就什么都不剩。
+
+### 21.2 机制：驱动上报状态 + 用户态看门狗
+
+驱动侧（`src/phxaccel/accel/phxfb.cpp`）新增两个**只读** sysctl：
+
+| sysctl | 含义 |
+| --- | --- |
+| `debug.phxfb_mode` | 当前模式号：`-1` = 没有 `PhxAMDFB`（`-phxfboff`），`1` = 原生，`2..5` = 缩放档 |
+| `debug.phxfb_luma` | 扫描输出 surface 的平均亮度（0–255，抽 8192 个像素，走 carve-out 的系统内存视图 `aliasMap`，不需要截屏权限），`≈0` = 面板上什么都没有 |
+
+用户态 `/Users/Shared/gpu/phxmoded`（源码 `tools/phxmoded/phxmoded.swift`，`swiftc -O` 编译，LaunchAgent `local.phxmoded`，`RunAtLoad` + `KeepAlive`）每 0.4 s 读一次 `debug.phxfb_mode`：
+
+1. 是 `1` → 记住当前 `CGDisplayMode` 对象（内存里）+ 指纹写 `~/Library/Application Support/phxmoded/lastgood.json`，清 trial；
+2. 变成 `2..5` → 写 `trial.json`（存上一档）→ **8 秒倒计时** → 连采 3 次 luma（间隔 0.5 s，取最大值）：`>4` 判定可用、`≤4` 判定黑屏 → `CGConfigureDisplayWithDisplayMode(…, .permanently)` 切回上一档并清 trial；
+3. 开机时若见到 `trial.json`（上次在试用期里死掉）→ 先恢复，再做别的。
+
+判据**只看 `debug.phxfb_mode`，不看宽/像素比**：这台机器的正常状态是「1920x1080 looks-like on 3840x2160」的 HiDPI，用宽高比判会被误判成缩放档（第一版就踩了，日志里 11:09:59 那次假 trial）。
+
+### 21.3 实测（本机，4 档全试）
+
+```
+switching to 2560x1440 pixel 2560x1440
+ 4s: mode=3 luma=0
+14s: mode=1 luma=174        <- 守护已回退
+phxmoded.log: trial: mode 3, 1920x1080@3840x2160 -> 2560x1440@2560x1440, 8 s
+              luma: best 0 over 3 samples = empty surface
+              trial: mode 3 renders nothing, restoring 1920x1080@3840x2160
+              apply: 1920x1080@3840x2160 -> ok
+```
+
+3200x1800 / 1920x1080 / 1600x900 同样 `luma 0`，同样被拉回。**结论：4 个缩放档在这套 passthrough 栈下都渲染不出来**，8 秒回退是它们唯一的安全网；真要能用的多档，必须在 kext 里真正重设 OTG（PPLL + eDP 链路），那是另一件事。
+
+想要彻底不看见这些档位：boot-args 加 `-phxfbnomodes`，只报原生一档。
+
+### 21.4 装新 kext 时同步过的三处（本次一次到位）
+
+| 位置 | 值 |
+| --- | --- |
+| `/Library/Extensions/PhxAccel.kext` | md5 `282daa45d674506c4f67b5d3d58025a2`，CDHash `6065deea3fa2b0bf9557d8f27a699f39d0c1c31b` |
+| `/var/db/KernelExtensionManagement/AuxKC/CurrentAuxKC/StashedExtensions/0A9BB9F2-…/PhxAccel.kext` | 同一 md5 |
+| `…/CurrentAuxKC/com.apple.kcgen.instructions.plist` → `kextsToBuild:com.luuumi.PhxAccel:cdHash` | `6065deea…` |
+
+`AuxiliaryKernelExtensions.kc` 2883584 字节，成员：`com.luuumi.PhxAccel 0.1` / `HighPointRR` / `HighPointIOP` / `AppleMobileDevice`。
+
+### 21.5 回滚
+
+```bash
+# 只退模式表，保留加速与新 sysctl
+#   boot-args 加 -phxfbnomodes
+# 退到 8 秒守护之前那一版（单档、无 sysctl）
+sudo cp /Users/mac/Documents/UM790-EFI恢复/PhxAccel.premodes-1227-1050 /Library/Extensions/PhxAccel.kext/Contents/MacOS/PhxAccel
+# 然后重建 AuxKC（见 20.8 的命令），重启
+```
+
+守护本身的开关：`launchctl bootout gui/$(id -u)/local.phxmoded`（或删 `~/Library/LaunchAgents/local.phxmoded.plist`）。
+
+### 21.6 现场健康读数（11:15）
+
+`db_flips 8535 == iop_ok 8535`、`iop_fail 0`、`mode 1`、`luma 231`、`reduceTransparency 0`（毛玻璃在）。
