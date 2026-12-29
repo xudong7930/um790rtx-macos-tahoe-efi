@@ -1349,3 +1349,58 @@ sudo cp /Users/mac/Documents/UM790-EFI恢复/PhxAccel.premodes-1227-1050 /Librar
 ### 21.6 现场健康读数（11:15）
 
 `db_flips 8535 == iop_ok 8535`、`iop_fail 0`、`mode 1`、`luma 231`、`reduceTransparency 0`（毛玻璃在）。
+
+---
+
+## 22. 显示熄屏 / 唤醒：BLON 门控 + 新帧亮屏（2026-12-29，已生效）
+
+### 22.1 结论先行
+
+- macOS 的**显示睡眠**（`pmset displaysleepnow`、空闲熄屏）走的是 `PhxAMDFB::setPowerState(ordinal)`，**不是** `kIOPowerAttribute`。上一次改动后实测：`pmset -g log` 记了 `Display is turned off/on`，但 `bl_off` 计数仍 0、`PhxTrace` 里没有 `powr` —— 边沿在 `setPowerState`。
+- 之前为什么“熄屏什么都不做”：`-phxfbext` 让连接报成外接，`start()` 里就**不创建背光 handler**（`fBacklight` 为空），而旧 `displayPower()` 第一行是 `if (!fBacklight || ...) return;` —— 直接返回。屏幕能黑是固件电路自己黑的，驱动层没参与，所以醒来是旧画面/闪一下。
+- 这不是 S3。S3 在本平台没有（同类机型 ACPI 只暴露 `S4 S5`）；要做整机低功耗睡眠只能走 S0i3 整套栈（`PhxS0ix` + `PhxCPPC` + 定制 `SSDT-DEEPIDLE`，强绑定 EC），不在本次范围。
+
+### 22.2 实现（`src/phxaccel/accel/phxfb.cpp`）
+
+| 位置 | 做法 |
+| --- | --- |
+| `backlightWrite()` | 管 `PANEL_BLON`（PWRSEQ0 `0x34c0+0x2f14` bit0）：亮度 0 → 清 bit0 并**回读刷新**（posted write 落到链路）；亮度 >0 → 仅在 `PWRSEQ bit4` 且 `OTG0_OTG_CONTROL(0x5001) bit0` 都成立时才拉起，链路没起来绝不清醒点亮 |
+| `displayPower()` | **不再依赖 `fBacklight`**，直写 PWM。熄屏：duty 0 → 断 BLON → `flipHome()` → 关光标；唤醒：先挂 BLON，等新帧落地再亮 |
+| `vblFire()` | 揭幕门控：`debug.phxfb_db_flips` 一变（新帧），立即 `backlightWrite(saved)`；250 ms 内无新帧兜底亮，不会卡黑屏。VBL 是软件定时器（按实测刷新率 tick），熄屏期间天然就是心跳 |
+| `setPowerState()` | 接上 `displayPower(ordinal != 0)`，仍立即 `kIOPMAckImplied`，不在控制器线程排队 |
+| `debug.phxfb_bl_test` | 可写 0/1 直接走同一条熄灭/唤醒代码，**免重启**验证 |
+
+### 22.3 实测（12-29 09:14，单次重启后；脚本 `/Users/Shared/gpu/diag/bltest.sh`）
+
+```text
+手测  sysctl -w debug.phxfb_bl_test=0 / =1
+      bl_off 1 · bl_on 1 · bl_reveal_ok 1 · bl_reveal_tmo 0
+系统  pmset displaysleepnow + caffeinate -u
+      pm_off 1 · bl_off 2 · pm_on 2 · bl_reveal_ok 2 · bl_reveal_tmo 0
+```
+
+内核日志（`log show --last 4m | grep "PhxAccel.*backlight"`）：
+
+```text
+backlight: display power off, level 1024, blon off
+backlight: display power on,  level 1024, blon held
+backlight: wake revealed (fresh frame), level 1024      # 17 ms（第二次 62 ms）
+```
+
+### 22.4 新增 sysctl（均已补进 `kFbOids[]`，不补会是 unknown oid）
+
+`debug.phxfb_bl_off` / `bl_on` / `bl_reveal_ok` / `bl_reveal_tmo` / `wake_deflash` / `pm_off` / `pm_on` / `bl_test`
+
+### 22.5 版本与回滚
+
+| 项 | 值 |
+| --- | --- |
+| 二进制 | md5 `60f1e97e0e890bd08888fd062b7bc9c3`，UUID `3E5E637A-660D-3F15-A3BC-9CEB53534A27` |
+| 留档 | `/Users/mac/Documents/UM790-EFI恢复/PhxAccel.pmhook-1229-0925`（前一版 `PhxAccel.blonwake-1229-0908`） |
+| 回滚 | boot-args 加 `-phxfboff`；或 `sudo cp UX…/PhxAccel.blonwake-1229-0908` 后重建 AuxKC 重启 |
+
+只想关掉“等新帧”的门控、保留 BLON 熄灭：`sudo sysctl -w debug.phxfb_wake_deflash=0`（立即点亮，可能闪一下旧帧）。
+
+### 22.6 EDID / DDC 线的状态（用户已叫停，勿再推进）
+
+合成的 128 字节 EDID（`phxEdidBuild`）、三个 `IODisplayEDID/EDID/EDID,DDC0` 属性、假 I2C 从机状态机仍在代码里；实测 macOS 只问过一次 `kConnectionSupportsLLDDCSense`，**从不调 `getDDCBlock()`、不走 DDC**，`AppleDisplay` 仍是 `unkn/0x717`。当前二进制包含这段代码但 `-phxfbext` 下不触发。
