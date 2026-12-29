@@ -1515,3 +1515,27 @@ sudo cp -p /Users/mac/Documents/UM790-EFI恢复/libvulkan_radeon.GPUBundles.pre-
 - 因此顺手把白名单 kext 装进了 ESP：`EFI/OC/Kexts/PhxBringup.kext` 现在是 `md5 1f88ea0e…`（旧 `14834c72…` 备份在 `UM790-EFI恢复/PhxBringup.pre-vcnwhitelist-1229/`）。OC 注入不需要签名（新旧都是 unsigned，`amfi=0x80` 放行）。
 
 重启后跑完整 8 步：`echo sbjsw | sudo -S -p '' sh vcn/run_m2.sh`（自带 180 s 看门狗，卡死自动重启，日志落 `vcn/logs/`）。
+
+### 26. VCN 4.0.2 完整 8 步：M1 PASS（2026-12-29）
+
+M1 的前置（SMU 是否接受 `PowerUpVcn`）在不换 kext、不重启的前提下先用 `phxctl wreg` 手写 SMU 邮箱验掉了（见 25 节）。装白名单 kext 重启后跑 `vcn_up.sh --run`，8 步全绿：
+
+| 步骤 | 关键读回 |
+| --- | --- |
+| 1 PSP LOAD_IP_FW VCN(13) | `kr 0/status 0`，67 ms，fw_addr `0x8008a10000` |
+| 2 SMU PowerUpVcn | `resp 0x01 OK`，`POWER_STATUS 0x1`，`VERSION 0x00040002` |
+| 3 stage vcn0_area.bin | 724,992 B @ VRAM `0x4a00000` |
+| 4 DPG 模式 | `PG_MODE|PG_EN` = `0x105` |
+| 5 PSP LOAD_IP_FW VCN0_RAM(49) | `kr 0`，1 ms（VCPU 启动） |
+| 6 统一 ring | BASE `0x4a00000`，SIZE `0x400`，`RB_ENABLE 0x1ff`，`fw_shared 0x101→0x001` |
+| 7 ring test | WPTR `0x40` → RPTR `0x40`（1 次读到位） |
+| 8 IB 测试 | create-session → **fence 1**；destroy → **fence 2** |
+
+`M1 PASS: VCN0 ring test and decode create/destroy IB test passed`。fence 是 VCPU 自己写进 VRAM 的，所以这不是“寄存器能写”，而是 **VCN 真的在执行 IB**。VCN 提交路径的移植自此有实机依据。
+
+**这次踩到两个坑，都已修：**
+
+1. **VCN 开着 DPG + ring 时关机会把 WindowServer 卡死。** 10:01 那次关机，WindowServer 主线程 40 s 没 checkin，被 WATCHDOG 杀掉（`bug_type 409`、`displayState OFF`），表现成“黑屏只剩鼠标，一两分钟后重启”。→ `run_m2.sh` 默认 `POWER_DOWN=1`，跑完先把 VCN0 关掉。
+2. **外壳脚本自己的 bug。** `set -u` 下 `$rc，`（中文逗号紧贴变量名）被 bash 当成变量名 `rc，`，报错退出 → 看门狗没被 disarm，到点执行了系统重启。→ 变量全改 `${rc}`，看门狗 disarm 放进 `trap EXIT`，预检失败路径也不会留定时器。
+
+脚本：`vcn/m1_probe.sh`（零重启验上电）、`vcn/run_m2.sh`（8 步 + 看门狗 + 下电收尾），日志在 `vcn/logs/`，计划与缺口表在 `vcn/PLAN.md`。
