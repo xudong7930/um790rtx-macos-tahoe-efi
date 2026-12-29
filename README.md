@@ -1609,3 +1609,17 @@ sudo bash /Users/Shared/gpu/switch_metal_driver.sh --radv     # 软链切回 RAD
 
 - 黑屏/无桌面兜底：现有 `phxboot.sh` 在 WindowServer 90 s 内崩 3 次会 `m2_fail` → 关 PhxAMDFB 并自动重启进固件帧缓冲；届时从手机 SSH 或 Ubuntu 跑 `sudo bash /Users/Shared/gpu/switch_metal_driver.sh --radv; sudo rm -f /Users/Shared/gpu/phxboot-off; sudo touch /Users/Shared/gpu/phxboot-m2; sudo nvram phxfb-boot=1` 再重启一次即可回到 RADV 桌面。
 - 切换前全量备份：`/Users/Shared/gpu/backup/pre-phxnative-20261229-125833/`（含 `NVMTLDriver.bundle.active-radv.tgz`、`PhxGPU.tgz`、`PhxAccel.kext`、`esp/config.plist`、`OC-Kexts.tgz`、`nvram.plist`、`ioreg.txt`、`sysctl.txt`、`SHA256SUMS.txt`）。
+
+### 30.4 重启后实机验收（2026-12-29 13:03 开机）
+
+| 检查项 | 结果 |
+| --- | --- |
+| phxboot | `PhxAMDFB on the panel: 1`，13:04:55 `done`，`phxfb-boot=1` 已重新武装，pending 清除 |
+| WindowServer | `vmmap`/`lsof` 确认加载 `/Library/GPUBundles/NVMTL-Native.bundle/Contents/MacOS/NVMTLDriver`；PID 200 |
+| 其他 GUI 进程 | Finder / loginwindow / ControlCenter / Safari 均加载 `NVMTL-Native.bundle` |
+| 崩溃报告 | 13:03 开机后 `DiagnosticReports` 新增 0 条 |
+| 显示 | `debug.phxfb_mode=1`、`luma=231`、`iop_ok=4678`、`iop_fail=0` |
+| Metal 冒烟 | `mtlsmoke`：设备 `AMD Radeon 780M (PhxNativeMetal)`，compute + render `SMOKE PASS` |
+| AV1 硬编 | `av1vt 1920 1080 30`：30/30 编 + 30/30 解；`vtprobe` h264/hevc/av1=true |
+| VCN | `vcnib`: submits=65 stuck=0；`debug.phxvcn/phxmmvm/phx_av1_cap` 全 1 |
+| WindowServer 占用 | 旧 RADV 约 `30.7% CPU / 442 MB RSS` → 原生约 `21–22% CPU / 380 MB RSS` |
