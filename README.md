@@ -1476,3 +1476,18 @@ sudo cp -p /Users/mac/Documents/UM790-EFI恢复/libvulkan_radeon.GPUBundles.pre-
 部署位置：`/Users/Shared/gpu/fw/vcn_4_0_2.bin`、`/Users/Shared/gpu/vcnup/{vcn_up.sh,vcn/}`；源与计划在 `/Users/mac/Documents/um790-黑苹果/vcn/PLAN.md`。
 
 阶段 2（下一轮）：装 PhxBringup → 重启 → **先武装 90 s 自动重启看门狗** → `vcn_up.sh --run`，判定 `M1 PASS` + decode create/destroy IB 的 `fence 2`。阶段 3 才轮到三套 VideoToolbox 插件与 `debug.phx_av1_cap`（我们这份 `PhxAccel` 没有该 sysctl，要一并移植）。
+
+### 24.1 阶段 3 预置（同日离线完成，未安装）
+
+三套 VideoToolbox 插件已离线归档并核对，与我们的 kext 是**同一套 ABI**（`UC_TYPE 'N48N'`，只用 selector 0/1/3/4/5/6/7/8/21，均在 `PhxBringup` 已有）：
+
+| 产物 | 状态 | 落地位置 |
+| --- | --- | --- |
+| `PhxVADriver.bundle`（H.264/HEVC/VP9 AVD 加速器） | 已归档，ad-hoc 签名，x86_64 | `…/CoreTypes.bundle/Contents/Library/PhxGPU/` |
+| `AMDRadeonVADriver2.bundle`（GVA 桥） | 同上 | 同上 |
+| `PhxAV1VideoDecoder.bundle`（系统级 `av01` VT 解码器） | 同上；`CMDependencies` 要求 `IOGVAVP9Decode` 键 | 同上 |
+| `PhxMediaExtensions.app` + `PhxAV1Decoder.appex`（沙盒 ME 路径） | 同上 | `/Applications/` |
+
+真正的阻塞是 kext 里**没有 VCN 提交路径**，缺口 7 项（详见 `vcn/PLAN.md` 阶段 3 详勘）：`doSubmit` 拒 `ip_type 7`（`PhxBringup.cpp:2031/2095`）、无 VCN0 统一 ring 的 adopt/门铃/fence（上游 `gpuSubmitVcn` 等，约 600–900 行）、无 MMHUB VMID 1..15 池、QUERYINFO 未置 `PHXN_INFO_VCN`、无 `debug.phxvcn`、`PhxAccel` 缺 `debug.phx_av1_cap`/`phx_hevc_boardid`、`NVMTLDriver` 不在进程内注册 AV1。
+
+已备好：`vcn/stage/`（可直接拷贝的三套插件 + 宿主 app）、`vcn/install-vcn-plugins.sh`（`--install/--rollback/--status`，语法已校验，未执行）、`vcn/repo-files/`（上游原件）。急停开关：`/Library/GPUBundles/phxva-off`。
