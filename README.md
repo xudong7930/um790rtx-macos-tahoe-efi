@@ -1456,3 +1456,23 @@ sudo cp -p /Users/mac/Documents/UM790-EFI恢复/libvulkan_radeon.GPUBundles.pre-
 ```
 
 改动只在这两个 dylib，**不碰 kext、不碰 SSV、不用重启**；升级/重装 `NVMTLDriver.bundle` 或换 RADV 产物后需要重跑一次。
+
+---
+
+## 24. VCN 4.0.2 硬解移植：阶段 1（只读预检通过，2026-12-29）
+
+本机此前 `VTIsHardwareDecodeSupported`：`avc1/hvc1/av01/vp09` **全 false**，视频全走 CPU。上游无界14 的 VCN 不靠 kext 里的 C 函数上电，而是**用户态逐条 MMIO 写寄存器**跑完 `vcn_v4_0_start_dpg_mode`，所以关键只是"kext 有没有暴露那几把螺丝刀"。核对结果：`phxctl` 已有 `regs/wreg/vram/vramw/stage/loadfw`，`PhxBringup` 有 `DBG_WRITE_REG(108)`/`DBG_VRAM_WRITE(109)`/`DBG_FW_STAGE(104)`/`DBG_PSP_LOADIPFW(105)`/`DBG_DOORBELL(110)`，唯一缺口是 SMU 消息白名单里没有 `PowerUpVcn`。
+
+阶段 1 已完成（零风险、零重启）：
+
+| 项 | 结果 |
+| --- | --- |
+| 固件 `vcn_4_0_2.bin` | 395,664 B，md5 `80a57662b73e69fd15adaa501072bf51` ✓ |
+| 布局生成 | `area 289bb833…`(724,992 B)、`ram 769bfa03…`(216 B) 与上游 md5 完全一致（说明 IP 布局相同） |
+| kext 补丁 | SMU 白名单加 `PowerUpVcn 0x07` / `PowerDownVcn 0x06`，编译通过，产物 md5 `1f88ea0e…`，**未安装** |
+| `vcn_up.sh --check`（纯只读） | **passed**：`phxboot.log done 09:15:41`、`C2PMSG_64 0x80c20000`(bit31=idle)、SMU resp `0x1629a=1`、`UVD_POWER_STATUS 0xffffffff`(VCN0 从未上电)、`GB_ADDR_CONFIG 0x242` |
+| `vcn_up.sh --dry` | 8 步流程打印正常 |
+
+部署位置：`/Users/Shared/gpu/fw/vcn_4_0_2.bin`、`/Users/Shared/gpu/vcnup/{vcn_up.sh,vcn/}`；源与计划在 `/Users/mac/Documents/um790-黑苹果/vcn/PLAN.md`。
+
+阶段 2（下一轮）：装 PhxBringup → 重启 → **先武装 90 s 自动重启看门狗** → `vcn_up.sh --run`，判定 `M1 PASS` + decode create/destroy IB 的 `fence 2`。阶段 3 才轮到三套 VideoToolbox 插件与 `debug.phx_av1_cap`（我们这份 `PhxAccel` 没有该 sysctl，要一并移植）。
