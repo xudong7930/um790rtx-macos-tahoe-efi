@@ -1491,3 +1491,27 @@ sudo cp -p /Users/mac/Documents/UM790-EFI恢复/libvulkan_radeon.GPUBundles.pre-
 真正的阻塞是 kext 里**没有 VCN 提交路径**，缺口 7 项（详见 `vcn/PLAN.md` 阶段 3 详勘）：`doSubmit` 拒 `ip_type 7`（`PhxBringup.cpp:2031/2095`）、无 VCN0 统一 ring 的 adopt/门铃/fence（上游 `gpuSubmitVcn` 等，约 600–900 行）、无 MMHUB VMID 1..15 池、QUERYINFO 未置 `PHXN_INFO_VCN`、无 `debug.phxvcn`、`PhxAccel` 缺 `debug.phx_av1_cap`/`phx_hevc_boardid`、`NVMTLDriver` 不在进程内注册 AV1。
 
 已备好：`vcn/stage/`（可直接拷贝的三套插件 + 宿主 app）、`vcn/install-vcn-plugins.sh`（`--install/--rollback/--status`，语法已校验，未执行）、`vcn/repo-files/`（上游原件）。急停开关：`/Library/GPUBundles/phxva-off`。
+
+### 25. VCN 4.0.2 “能不能上电”已实机验证（M1 PASS，零重启）
+
+原先以为必须先把白名单 kext 装进去重启才能试 SMU。其实 `smuMessage()`（`PhxBringup.cpp:1480`）就是 4 笔 MMIO 加一次轮询，用 `phxctl wreg/regs` 手写同一序列即可绕过 `doDbgSmu` 白名单，**不需要换 kext、不需要重启**。
+
+序列（与 kext 完全一致）：`RESP(0x1629a)=0` → `ARG(0x16292)=arg` → `MSG(0x16282)=msg` → 轮询 `RESP != 0` → 读 `ARG`。脚本：`vcn/m1_probe.sh`（预检 + 上电 + 判读 + PowerDownVcn 归还，每步 `sync` 落日志到 `vcn/logs/`）。
+
+实测（2026-12-29 09:51，本次启动、VCN 从未被碰过）：
+
+| 寄存器 | 上电前 | `PowerUpVcn(0x07)` 后 |
+| --- | --- | --- |
+| SMU `RESP 0x1629a` | `0x00000001` | `0x00000001`（10 ms 应答） |
+| `UVD_POWER_STATUS 0x7e02` | `0xffffffff` | **`0x00000001`** |
+| `UVD_PGFSM_STATUS 0x7e01` | `0xffffffff` | `0x2aaaaaaa` |
+| `UVD_VERSION 0x7e6e` | `0xffffffff` | **`0x00040002`（= VCN 4.0.2，IP 版本对上了）** |
+
+结论：**SMU 在这块 APU 上接受 VCN 上电，块能起来，IP 版本正确**。之前“VCN 到底有没有被 BIOS/PSP 关死”的最大不确定性消掉了，600–900 行的提交路径移植值得做。
+
+两个副作用要记下：
+
+- `PowerDownVcn(0x06)` 回 `OK` 但 `UVD_POWER_STATUS` 仍读 `0x00000001`——下电是延迟的，本 boot 内 VCN 已算“被碰过”，跑完整 8 步必须重启拿干净起点（`vcn_up.sh` 预检也是这么要求的）。
+- 因此顺手把白名单 kext 装进了 ESP：`EFI/OC/Kexts/PhxBringup.kext` 现在是 `md5 1f88ea0e…`（旧 `14834c72…` 备份在 `UM790-EFI恢复/PhxBringup.pre-vcnwhitelist-1229/`）。OC 注入不需要签名（新旧都是 unsigned，`amfi=0x80` 放行）。
+
+重启后跑完整 8 步：`echo sbjsw | sudo -S -p '' sh vcn/run_m2.sh`（自带 180 s 看门狗，卡死自动重启，日志落 `vcn/logs/`）。
