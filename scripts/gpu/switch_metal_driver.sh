@@ -1,10 +1,10 @@
 #!/bin/bash
-# Local A/B switch for UM790 PhxGPU Metal driver (RADV bundle vs PhxNativeMetal v62).
+# Local A/B switch for UM790 PhxGPU Metal driver (RADV bundle vs PhxNativeMetal v64).
 # Layout (adapted from wujie14 switch_metal_driver.sh):
 #   active path : /Library/GPUBundles/NVMTLDriver.bundle -> symlink
 #   RADV bundle : /Library/GPUBundles/NVMTL-RADV.bundle   (our merged NVMTLDriver + AV1 enc/dec registration)
-#   Native      : /Library/GPUBundles/NVMTL-Native.bundle (PhxNativeMetal v62, zero Vulkan)
-#   staging src : /Users/Shared/gpu/phx-native-v62/NVMTLDriver.bundle
+#   Native      : /Library/GPUBundles/NVMTL-Native.bundle (PhxNativeMetal v64, zero Vulkan)
+#   staging src : /Users/Shared/gpu/phx-native-v64/NVMTLDriver.bundle
 # Safety gates (native bundle itself reads these):
 #   /Users/Shared/gpu/phx-native-off           global kill switch (native returns nil for every process)
 #   /Users/Shared/gpu/phx-native-windowserver  REQUIRED before reboot: WindowServer crashes with nil device if missing
@@ -14,7 +14,7 @@ G="/Library/GPUBundles"
 LINK="${G}/NVMTLDriver.bundle"
 RADV="${G}/NVMTL-RADV.bundle"
 NATIVE="${G}/NVMTL-Native.bundle"
-SRC_SYS="/Users/Shared/gpu/phx-native-v62/NVMTLDriver.bundle"
+SRC_SYS="/Users/Shared/gpu/phx-native-v64/NVMTLDriver.bundle"
 SRC_REPO="/tmp/wj14/mechrevo-wujie14-macos-tahoe-main/scripts/macos/build-out/native-metal/NVMTLDriver.bundle"
 WS_FLAG="/Users/Shared/gpu/phx-native-windowserver"
 KILL_FLAG="/Users/Shared/gpu/phx-native-off"
@@ -61,7 +61,7 @@ cmd_status() {
     echo "Active   : $LINK -> $cur"
     case "$cur" in
         "$RADV")   echo "Mode     : RADV (merged perf pack + AV1 enc/dec)" ;;
-        "$NATIVE") echo "Mode     : PhxNativeMetal v62 (zero Vulkan)" ;;
+        "$NATIVE") echo "Mode     : PhxNativeMetal v64 (zero Vulkan)" ;;
         *)         echo "Mode     : UNKNOWN" ;;
     esac
     echo "RADV sig : $(codesign --verify --strict "$RADV" 2>/dev/null && echo OK || echo INVALID)"
