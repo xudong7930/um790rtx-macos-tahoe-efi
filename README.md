@@ -1623,3 +1623,24 @@ sudo bash /Users/Shared/gpu/switch_metal_driver.sh --radv     # 软链切回 RAD
 | AV1 硬编 | `av1vt 1920 1080 30`：30/30 编 + 30/30 解；`vtprobe` h264/hevc/av1=true |
 | VCN | `vcnib`: submits=65 stuck=0；`debug.phxvcn/phxmmvm/phx_av1_cap` 全 1 |
 | WindowServer 占用 | 旧 RADV 约 `30.7% CPU / 442 MB RSS` → 原生约 `21–22% CPU / 380 MB RSS` |
+
+### 30.5 打开软件速度的 A/B 实测（2026-12-29）
+
+用 `scripts/gpu/tools/devbench.m`（新进程建 Metal 设备 + 编译 1 个最简 compute 管线）分别在两种驱动下冷进程各跑 5 次（RADV 测试完后已立刻切回 Native 并恢复 WS 门禁）：
+
+| 指标 | RADV（旧） | PhxNativeMetal v62 | 对比 |
+| --- | --- | --- | --- |
+| 创建 Metal 设备（预热后） | 23.3–27.6 ms | 17.5–22.4 ms | 约快 5–6 ms |
+| 首个 compute 管线编译（预热后） | 37.7–39.7 ms | 1.5–2.8 ms | **约 15×** |
+| 设备 + 管线总耗时（预热后） | 63.6–66.9 ms | 19.0–24.5 ms | **约 2.8×** |
+| 首次冷编译（首跑） | 291–344 ms | 377–397 ms | 基本同量级（系统着色器缓存主导） |
+
+- 结论：体感提速来自「驱动初始化 + 首个管线编译」；普通 App 主体启动仍由磁盘/框架加载主导（`launchbench.py` 测 Calculator/Safari 从 `open` 到进程出现约 67–68 ms，主要由 LaunchServices 决定，区分不出驱动差异）。
+- 附带：`WindowServer` 从旧 RADV 约 30.7% CPU / 442 MB RSS 降到 21–22% / 380 MB；`debug.phxfb_mode=1`、`iop_fail=0`。
+
+### 30.6 第二次重启复核 + 四项收益清单收尾（2026-12-29 14:22 开机）
+
+- `phxboot` 14:22:43 开始、14:24:19 `done`，`phxfb-boot=1` 重新武装，`pending` 清除；`WindowServer`（PID 200）确认加载 `NVMTL-Native.bundle`；本次开机后 `DiagnosticReports` 新增 0 条；`phxfb_mode=1`、`luma=234`、`iop_ok=4326 / iop_fail=0`。
+- `av1vt 1920 1080 30`：30/30 编 + 30/30 解；`vcnib submits=71 stuck=0`；`debug.phxvcn=1`。
+- 四项收益全部完成：① boot-args 去 `cpuname`（`revpatch=sbvmm`、`revcpu=0`）；② 上游 RADV 性能包已源码合并进 `NVMTL-RADV.bundle`（PR #67/#68/#73/#74/#75 + 我们的 AV1 编解码注册）；③ AV1 硬编已注册并实测通过（VP9 为上游同款能力键限制，非缺陷）；④ PhxNativeMetal v62 原生 Metal 上线（零 Vulkan，A/B 秒切）。
+- nullarc 本地提交的源码补丁留档：`docs/patches/nullarc-av1-perfpack.diff`（843d792..65b62cd，仅文本源码，不含二进制）。
