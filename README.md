@@ -1576,3 +1576,36 @@ M1 的前置（SMU 是否接受 `PowerUpVcn`）在不换 kext、不重启的前�
 - 验收：`av1vt 1920 1080 30` → 30/30 编 + 30/30 解，submits 203→268，stuck=0；`vcn/mtlsmoke`（新增 Metal compute+render 冒烟）→ `RADV PHOENIX` 设备、compute 1024 线程全对、渲染取色正确，`SMOKE PASS`；`libvulkan_radeon.dylib` flat-namespace 绑定 0（已剥离）。
 - git：nullarc `65b62cd`（本地仓库，origin 为上游 luuumi-dev/nullarc，仅本地提交）。
 - 回滚：把 `NVMTLDriver.pre-perfpack-20261229-125402` 拷回 `/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver` 并重签；WindowServer 等老进程仍需下次重启才全量切到新驱动。
+
+## 30. PhxNativeMetal v62 零 Vulkan 原生 Metal 驱动上线（2026-12-29）
+
+### 30.1 结论先行
+
+- 从上游 `lhdswl/mechrevo-wujie14-macos-tahoe` 取预编译已签名 `PhxNativeMetal v62`（`NVMTLDriver.bundle`，x86_64，UUID `B0357A13-6D8E-365A-8C8F-29C436759A74`，18 MB，零 Vulkan/零 RADV/零 LLVM，内含 AV1 解码+编码双注册），热切换后**新进程立即生效**，A/B 可秒切回 RADV。
+- 热试水（apps-only，不动 WindowServer）全部通过：`mtlsmoke` 显示 `AMD Radeon 780M (PhxNativeMetal)`，compute 1024 线程与渲染三角形结果正确（`SMOKE PASS`）；`av1vt` 1080p 30/30 编 + 30/30 解、4K 15/15 编 + 15/15 解，EncoderID 仍为 `com.wujie14.videotoolbox.videoencoder.av1.phx`；`vtprobe` h264/hevc/av1=true。
+- 已置 `/Users/Shared/gpu/phx-native-windowserver` 门禁，**重启后 WindowServer 才切到 PhxNativeMetal**（当前 WindowServer 仍在内存里跑旧 RADV）。
+
+### 30.2 本机 A/B 布局（适配本地：不再动系统 PhxGPU 目录）
+
+| 路径 | 内容 |
+| --- | --- |
+| `/Library/GPUBundles/NVMTLDriver.bundle` | 符号链接（唯一 active 入口，PhxAccel 的 `MetalPluginName` 仍指向它） |
+| `/Library/GPUBundles/NVMTL-RADV.bundle` | 原现役 RADV 包（29 节性能包 + 27 节 AV1 编解码注册 + `libnvmtl_translate.dylib` + `air-runtime`） |
+| `/Library/GPUBundles/NVMTL-Native.bundle` | 安装后的 PhxNativeMetal v62（重签校验通过，导出符号仅 `_OBJC_CLASS_$_NVMTLDevice`/`_OBJC_METACLASS_$_NVMTLDevice`，`otool -L` 无 Vulkan/LLVM/translator） |
+| `/Users/Shared/gpu/phx-native-v62/NVMTLDriver.bundle` | 上游原件留档 |
+| `/Users/Shared/gpu/switch_metal_driver.sh` | 本地切换脚本（`--status/--install/--native/--radv/--native-windowserver/--upgrade-ws/--off`） |
+| `/Users/Shared/gpu/phx-native-windowserver` | WindowServer 原生门禁（**缺它重启会让 WindowServer 拿到 nil 设备 SIGABRT**） |
+| `/Users/Shared/gpu/phx-native-off` | 全局熔断（native 对所有进程返回 nil，仅作标记用） |
+
+- 关键：`nvmtl-allow.txt` 里的 `!WindowServer` 只对旧 RADV 驱动生效；native 包自带别名类只认 `-` 开头的拒绝项和 `phx-native-windowserver` 门禁，所以无需改白名单（phxboot 每次开机仍会重写该文件，保持兼容）。
+- 本地布局与上游不同（上游是 `PhxGPU/NVMTLDriver.bundle` + `PhxGPU/Native/NVMTLDriver.bundle`，本机原来是实目录），因此没直接跑上游 `switch_metal_driver.sh --upgrade-ws`，改用等价本地脚本完成同样步骤（先迁 RADV 为实包再建软链索引）。
+
+### 30.3 卸载 / 回滚
+
+```bash
+sudo bash /Users/Shared/gpu/switch_metal_driver.sh --radv     # 软链切回 RADV 并删 WS 门禁
+# 之后再正常重启一次，WindowServer 与所有进程回到 RADV
+```
+
+- 黑屏/无桌面兜底：现有 `phxboot.sh` 在 WindowServer 90 s 内崩 3 次会 `m2_fail` → 关 PhxAMDFB 并自动重启进固件帧缓冲；届时从手机 SSH 或 Ubuntu 跑 `sudo bash /Users/Shared/gpu/switch_metal_driver.sh --radv; sudo rm -f /Users/Shared/gpu/phxboot-off; sudo touch /Users/Shared/gpu/phxboot-m2; sudo nvram phxfb-boot=1` 再重启一次即可回到 RADV 桌面。
+- 切换前全量备份：`/Users/Shared/gpu/backup/pre-phxnative-20261229-125833/`（含 `NVMTLDriver.bundle.active-radv.tgz`、`PhxGPU.tgz`、`PhxAccel.kext`、`esp/config.plist`、`OC-Kexts.tgz`、`nvram.plist`、`ioreg.txt`、`sysctl.txt`、`SHA256SUMS.txt`）。
