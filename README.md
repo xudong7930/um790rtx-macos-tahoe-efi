@@ -1539,3 +1539,40 @@ M1 的前置（SMU 是否接受 `PowerUpVcn`）在不换 kext、不重启的前�
 2. **外壳脚本自己的 bug。** `set -u` 下 `$rc，`（中文逗号紧贴变量名）被 bash 当成变量名 `rc，`，报错退出 → 看门狗没被 disarm，到点执行了系统重启。→ 变量全改 `${rc}`，看门狗 disarm 放进 `trap EXIT`，预检失败路径也不会留定时器。
 
 脚本：`vcn/m1_probe.sh`（零重启验上电）、`vcn/run_m2.sh`（8 步 + 看门狗 + 下电收尾），日志在 `vcn/logs/`，计划与缺口表在 `vcn/PLAN.md`。
+
+## 27. 阶段 3 完成：VCN 硬解插件 + AV1 硬编注册（2026-12-29）
+
+### 27.1 硬解部分
+
+- `PhxGPU/VideoPlugIns/PhxAV1VideoDecoder.bundle`、`PhxAV1VideoEncoder.bundle` 装到 `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/VideoPlugIns/`，并软链到 `/Library/Video/Plug-Ins/`（root:wheel，重签并 `codesign --verify --strict` 通过）。
+- 系统级 VT 插件目录同时有 `PhxVADriver.bundle`、`AMDRadeonVADriver2.bundle`（软链到 `/Library/GPUBundles/`），`local.vcnboot` 开机自启把 VCN ring 拉起来。
+- 真样片 4K H.264 / HEVC 硬解通过；`vtprobe` 结果 `h264=true hevc=true av1=true vp9=false`。
+- VP9 为 false 不是缺陷：Apple 只给 AV1 提供 IOAVD 能力键，上游同样不发布 VP9 能力键（PhxAccel 里的 `IOGVAVP9Decode` 与上游一致）。
+
+### 27.2 AV1 硬编：缺的一步是进程内注册
+
+直接装 `PhxAV1VideoEncoder.bundle` 后 `VTCompressionSessionCreate('av01')` 报 **-12908**：VideoToolbox 需要进程内调用
+`VTRegisterVideoEncoderWithInfo` / `VTRegisterVideoDecoderWithInfo` 注册，光有 bundle 不够。
+
+- 在 `src/nmplugin/NVMTLDevice.m` 的 780M Metal 设备初始化分支（`initWithAcceleratorPort`，vendor `0x1002`）里加入 AV1 解码 + 编码双注册，并用 `_dyld_register_func_for_add_image` 兜底等 VideoToolbox 后加载；
+- 路径做 4 级父目录 root 属主校验；提供热开关：`/Library/GPUBundles/phxva-no-enc`（关编码）、`phxav1-off` / `/Users/Shared/gpu/av1-hw-off` / `phxva-off`（关解码）。
+- 验证：`phx_av1 selftest` 1080p/4K 8&10bit 全过（PSNR 57–62 dB）；系统级 VT 1080p 60 帧编码 60/60（EncoderID `com.wujie14.videotoolbox.videoencoder.av1.phx`）；VT 编→解往返 4K 15/15、1080p 30/30。
+- 测试工具：`vcn/av1vt.m`（`av1vt [w h n]`，先建 Metal 设备再 VT 编→解往返并统计 VCN submits）、`phxctl/phx_av1`。
+- git：nullarc `84c0278`。
+
+## 28. boot-args 去掉 `cpuname`：防 Tahoe `AppleSystemInfo` SIGBUS（2026-12-29，已生效）
+
+- 改 ESP `EFI/OC/config.plist` 与 NVRAM：`revpatch=sbvmm,cpuname` → `revpatch=sbvmm`，`revcpu` 1→0（保留 `revcpuname="AMD Ryzen 9 7940HS"`）；`NVRAM/Delete` 补 `cpuname` 相关键，live nvram 删除 `revcpu`/`revpatch` 变量。
+- 备份：`/Users/Shared/gpu/backup-pre-cpuname-20261229-122922/config.plist`、ESP `config.plist.bak-cpuname-*`。
+- 重启后验收：boot-args 只剩 `revpatch=sbvmm`，无 `rev*` nvram 变量；`debug.phxvcn/phxmmvm/phx_av1_cap` 全 1；CPU 仍显示 `8-Core Intel Xeon W`；`vtprobe` 不变。
+
+## 29. 合并上游 RADV 性能包（PR #67/#68/#73/#74/#75）进本地 NVMTLDriver（2026-12-29）
+
+- 上游 `install_upstream_perf_pack.sh` 是热替换整个 NVMTLDriver 二进制，但该二进制只有 AV1 解码注册、**没有编码器注册**，直接装会破坏 27 节的 AV1 硬编；且它假设 PhxGPU 布局（软链），本机现役是 `/Library/GPUBundles/NVMTLDriver.bundle` 实目录。
+- 改为源码合并：把上游 `scripts/macmini/` 的 7 个 wujie14 NVMTL 源码（NVMTLDevice.m / NVMTLDevice_contract.m / NVMTLEventSync.m / NVMTLLibraryLoad.m / NVMTLObjects.m/.h / nvmtl_vk.c/.h）覆盖到 `nullarc/src/nmplugin/`，补入缺失的 `nvmtl_sampler_key.h`（取自 luuumi-dev/nullarc），上游 AV1 注册块替换为 27 节自写的 **解码+编码双注册**版本（绝对路径指向 `PhxGPU/VideoPlugIns/`），沿用 `nvmtl_phx_av1_register()` 调用点。
+- 产物标记齐全：`matched AMD Phoenix family accelerator`、`multi-plane surface host-import`、`pso cache: HIT`、`fc fast-memo: HIT`、`VkPipelineCache`、`barrier fix: promoted`、`NVMTL_NO_BARRIER_FIX`、`fc dce: pruned`、`integrated UMA default OFF`、`G13 surface-in async`、`PhxAV1_VTEncoder`；导出符号含 `_nvmtl_surface_prune`、`_nvmtl_compute_pso_cache_key`、`_nvmtl_fc_fast_key`、`_nvmtl_phx_av1_register`、`_nvmtl_fc_dce_air`、`_nvmtl_vk_is_integrated`、`_nvmtl_vk_cmd_image_host_upload`。
+- 构建：`src/nmplugin/build.sh /Users/mac/Documents/um790-黑苹果/nullarc-build/Vulkan-Headers/include` → `NVMTLDriver.new` 1,627,864 B。
+- 部署：备份 `/Users/Shared/gpu/backup/NVMTLDriver.pre-perfpack-20261229-125402`，替换后重签并 `codesign --verify --strict` 通过；杀 `VTDecoderXPCService`/`VTEncoderXPCService` 后新进程即用新驱动。
+- 验收：`av1vt 1920 1080 30` → 30/30 编 + 30/30 解，submits 203→268，stuck=0；`vcn/mtlsmoke`（新增 Metal compute+render 冒烟）→ `RADV PHOENIX` 设备、compute 1024 线程全对、渲染取色正确，`SMOKE PASS`；`libvulkan_radeon.dylib` flat-namespace 绑定 0（已剥离）。
+- git：nullarc `65b62cd`（本地仓库，origin 为上游 luuumi-dev/nullarc，仅本地提交）。
+- 回滚：把 `NVMTLDriver.pre-perfpack-20261229-125402` 拷回 `/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver` 并重签；WindowServer 等老进程仍需下次重启才全量切到新驱动。
