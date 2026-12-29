@@ -1404,3 +1404,16 @@ backlight: wake revealed (fresh frame), level 1024      # 17 ms（第二次 62 m
 ### 22.6 EDID / DDC 线的状态（用户已叫停，勿再推进）
 
 合成的 128 字节 EDID（`phxEdidBuild`）、三个 `IODisplayEDID/EDID/EDID,DDC0` 属性、假 I2C 从机状态机仍在代码里；实测 macOS 只问过一次 `kConnectionSupportsLLDDCSense`，**从不调 `getDDCBlock()`、不走 DDC**，`AppleDisplay` 仍是 `unkn/0x717`。当前二进制包含这段代码但 `-phxfbext` 下不触发。
+
+### 22.7 空闲定时熄屏实测（09:20，`displaysleep 1` 加速验证后已恢复 10）
+
+```text
+09:19:55  pmset: Display is turned off        ← 系统侧先宣告
+09:20:09.920  backlight: display power off, level 1024, blon off   ← 驱动真正切 BLON（滞后约 14 s，属正常 dim→blank 节奏）
+09:20:11.479  backlight: display power on,  level 1024, blon held
+09:20:11.592  backlight: wake revealed (fresh frame)               ← 112 ms
+```
+
+计数收尾：`pm_off 2 · pm_on 3 · bl_off 3 · bl_on 3 · reveal_ok 3 · tmo 0`。结论：**定时熄屏与 `displaysleepnow` 走同一条 `setPowerState` 边沿**，只是晚十几秒到驱动；空闲熄屏可以放心用。
+
+`pmset -a displaysleep 10`，`sleep` 仍 0（不做整机睡眠）。
