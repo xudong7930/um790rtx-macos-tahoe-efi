@@ -1417,3 +1417,42 @@ backlight: wake revealed (fresh frame), level 1024      # 17 ms（第二次 62 m
 计数收尾：`pm_off 2 · pm_on 3 · bl_off 3 · bl_on 3 · reveal_ok 3 · tmo 0`。结论：**定时熄屏与 `displaysleepnow` 走同一条 `setPowerState` 边沿**，只是晚十几秒到驱动；空闲熄屏可以放心用。
 
 `pmset -a displaysleep 10`，`sleep` 仍 0（不做整机睡眠）。
+
+---
+
+## 23. RADV flat 弱绑定剥离（2026-12-29，已生效，零重启）
+
+### 23.1 做了什么
+
+Mesa 的 `libvulkan_radeon.dylib` 在 Darwin 上用 `-undefined dynamic_lookup` 链接，ld64 把 RADV **未实现**的 Vulkan 入口点全记成 `BIND_SPECIAL_DYLIB_FLAT_LOOKUP`（序号 -2）的 weak-import 指针绑定，共 **6601 条**。dyld 每次加载这个镜像都要逐条平铺扫描进程内所有镜像（与是否命中无关），代价就是加载变慢。这些槽在 `__DATA` 里本来就是 0、进程内也没有任何镜像能提供，删掉不影响任何真实绑定（保留 92 条真实 dylib bind）。
+
+脚本来自上游 `lhdswl/mechrevo-wujie14-macos-tahoe`，本地留档：`/Users/mac/Documents/um790-黑苹果/strip_radv_flat_binds.py`（支持 `--check` 只检不改）。
+
+### 23.2 关键坑：改哪一份
+
+`NVMTLDriver.bundle` 里写死的加载路径是 **`/Library/GPUBundles/nvmtl/`**，不是 `…/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/`。两份文件 md5 相同（`ef5c2bd5…`），但只有前者被实际加载——第一版只改了 PhxGPU 那份，实测 `MTLCreateSystemDefaultDevice` 与进程启动**毫无变化**（235→270 ms / 0.24 s），差点判定“这项没收益”。两份现已都处理。
+
+### 23.3 实测（编译成二进制的冷进程，5 次取中位）
+
+| 指标 | 原库 | 剥离后 | 倍数 |
+| --- | --- | --- | --- |
+| `LC_DYLD_INFO_ONLY bind_size` | `292776 B` | **`712 B`** | 剥离 6601 条 |
+| `dlopen`（裸库） | 214.7 ms | **2.0–4.5 ms** | ~50–100× |
+| 进程启动 `real`（含 MTL 设备创建） | **0.24 s** | **0.03 s** | ~8× |
+| `MTLCreateSystemDefaultDevice` 冷启 | **235.8 ms** | **22.8 ms** | ~10× |
+
+功能验证：`addk` 计算内核 4096 线程 → `out[0]=1.0`、`out[4095]=4096.0`、`status=4`（completed）；`system_profiler SPDisplaysDataType` 正常（3840×2160 / UI 1920×1080）；`NVMTL lazy air … 0 failed`；无 GPU Restart / panic。
+
+### 23.4 部署与回滚
+
+```bash
+# 剥离（两份都做，一次性）
+sudo python3 /Users/mac/Documents/um790-黑苹果/strip_radv_flat_binds.py /Library/GPUBundles/nvmtl/libvulkan_radeon.dylib
+sudo codesign --force --sign - /Library/GPUBundles/nvmtl/libvulkan_radeon.dylib
+sudo codesign --verify --strict /Library/GPUBundles/nvmtl/libvulkan_radeon.dylib
+
+# 回滚（原库备份，直接覆盖即可，签名随文件一起回来）
+sudo cp -p /Users/mac/Documents/UM790-EFI恢复/libvulkan_radeon.GPUBundles.pre-strip-1229.dylib /Library/GPUBundles/nvmtl/libvulkan_radeon.dylib
+```
+
+改动只在这两个 dylib，**不碰 kext、不碰 SSV、不用重启**；升级/重装 `NVMTLDriver.bundle` 或换 RADV 产物后需要重跑一次。
