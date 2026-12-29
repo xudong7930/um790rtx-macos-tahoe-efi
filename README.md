@@ -1644,3 +1644,21 @@ sudo bash /Users/Shared/gpu/switch_metal_driver.sh --radv     # 软链切回 RAD
 - `av1vt 1920 1080 30`：30/30 编 + 30/30 解；`vcnib submits=71 stuck=0`；`debug.phxvcn=1`。
 - 四项收益全部完成：① boot-args 去 `cpuname`（`revpatch=sbvmm`、`revcpu=0`）；② 上游 RADV 性能包已源码合并进 `NVMTL-RADV.bundle`（PR #67/#68/#73/#74/#75 + 我们的 AV1 编解码注册）；③ AV1 硬编已注册并实测通过（VP9 为上游同款能力键限制，非缺陷）；④ PhxNativeMetal v62 原生 Metal 上线（零 Vulkan，A/B 秒切）。
 - nullarc 本地提交的源码补丁留档：`docs/patches/nullarc-av1-perfpack.diff`（843d792..65b62cd，仅文本源码，不含二进制）。
+
+## 31. 涉及的 Git 仓库与上游项目记录（2026-12-29 汇总）
+
+| 项目 | 上游地址 | 本机路径 / 状态 | 用途 |
+| --- | --- | --- | --- |
+| 本文档与脚本仓库（自建） | `git@github.com:xudong7930/um790rtx-macos-tahoe-efi.git`（网页 `https://github.com/xudong7930/um790rtx-macos-tahoe-efi`） | `/Users/mac/Documents/um790-黑苹果/um790rtx-macos-tahoe-efi`，`main` 与 origin 同步 | README、切换/基准脚本、EFI 恢复脚本、补丁留档 |
+| NullMoth / nullarc（RADV Metal 插件 + PhxBringup/PhxAccel 基础） | `https://github.com/luuumi-dev/nullarc.git` | `/Users/mac/Documents/um790-黑苹果/nullarc-build/nullarc`，partial clone（blob:none），detached HEAD `65b62cd`；本地多出 2 个提交 `84c0278`（AV1 编解码 VT 注册）、`65b62cd`（合并上游性能包），**未推送上游**（origin 非本人仓库），源码补丁留档在 `docs/patches/nullarc-av1-perfpack.diff` | 29 节性能包合并目标、`src/nmplugin` AV1 注册与构建 |
+| 无界 14 macOS Tahoe 上游（`lhdswl`） | `https://github.com/lhdswl/mechrevo-wujie14-macos-tahoe`（tarball：`https://codeload.github.com/lhdswl/mechrevo-wujie14-macos-tahoe/tar.gz/refs/heads/main`） | 不常驻 git clone；2026-12-29 解压到 `/tmp/wj14/mechrevo-wujie14-macos-tahoe-main`（`/tmp` 重启会清）。关键产物已落盘：`/Users/Shared/gpu/phx-native-v62/NVMTLDriver.bundle`（v62，UUID `B0357A13-6D8E-365A-8C8F-29C436759A74`）；`vcn/repo-files/` 有其中 `apps/`、`scripts/` 参考副本 | 27 节 AV1 插件、29 节 RADV 性能包源码（`scripts/macmini/*_wujie14.*`）、30 节 PhxNativeMetal v62、`switch_metal_driver.sh` 原型、README 部署红线 |
+| Vulkan-Headers（Khronos） | `https://github.com/KhronosGroup/Vulkan-Headers.git` | `/Users/mac/Documents/um790-黑苹果/nullarc-build/Vulkan-Headers`，commit `b32b336`（Update for Vulkan-Docs 1.4.372） | `src/nmplugin/build.sh` 编译 NVMTLDriver 的头文件 include |
+| Linux 内核（Linus） | `https://github.com/torvalds/linux.git` | `/Users/mac/Documents/um790-黑苹果/linux-dc`，sparse clone，commit `e5f0a69`（Linux 6.17） | VCN 4.0.2 / PSP / MMHUB / SMU 寄存器与初始化流程参考（M1 8 步移植） |
+| MacKernelSDK（Acidanthera） | `https://github.com/acidanthera/MacKernelSDK`（tarball `.../tar.gz/refs/heads/master`） | `/Users/mac/Documents/um790-黑苹果/nullarc-build/MacKernelSDK-master`、`mksdk.tar.gz` | kext 编译头文件与静态库 |
+| GenSMBIOS（corpnewt） | `https://github.com/corpnewt/GenSMBIOS` | 未常驻克隆（早期生成三码/机型用） | 生成 MacPro7,1 SMBIOS（现已写入 config.plist，不再重复生成） |
+
+补充说明：
+
+- 上游 `lhdswl/mechrevo-wujie14-macos-tahoe` 自身说明其基础来自 `luuumi-dev/nullarc`；其 `native-metal` 编译栈还依赖 Mesa 的 NIR/ACO（上游源码/预编译产物已包含，未在本机单独建 git 仓库）。
+- 本机 `nullarc` 的两个本地提交只在本地（未推送到 `luuumi-dev/nullarc`，避免污染上游）；若以后要在 GitHub 留存，可 fork 到 `xudong7930/nullarc` 后推送，或直接用 `docs/patches/nullarc-av1-perfpack.diff` 重建。
+- 历史文档中提及但不属于当前依赖的：VoodooHDA 3.6.8（DP/HDMI 音频实验已回滚，已否决）；SimpleHDA、MacButler/Mac 管家、PhxS0ix/PhxCLPC、WujieBar 等上游项目均未纳入本机 V1 栈。
